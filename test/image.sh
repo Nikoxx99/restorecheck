@@ -30,8 +30,8 @@ secret_key = "s"
 [[backup]]
 name = "shop"
 prefix = "x"' "$image" >/dev/null
-for _ in $(seq 150); do docker logs $id-serve 2>&1 | grep -q UNCHECKED && break; sleep .5; done
-docker logs $id-serve
-docker logs $id-serve 2>&1 | grep -q UNCHECKED
+# through a file: "docker logs | grep -q" dies of a broken pipe now and then
+for _ in $(seq 150); do docker logs $id-serve > "$w/log" 2>&1; grep -q UNCHECKED "$w/log" && break; sleep .5; done
+cat "$w/log"; grep -q UNCHECKED "$w/log"
 start=$SECONDS; docker stop -t 9 $id-serve >/dev/null; [ $((SECONDS - start)) -lt 8 ] || { echo "serve ignored the stop signal"; exit 1; }
 echo "all good"
