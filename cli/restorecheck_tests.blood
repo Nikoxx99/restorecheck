@@ -1,0 +1,156 @@
+namespace restorecheck
+
+priv const MINIMAL: str = r#"
+[storage]
+endpoint = "https://acc.r2.cloudflarestorage.com/"
+bucket = "backups"
+access_key = "$KEY"
+secret_key = "${SECRET}"
+
+[[backup]]
+name = "shop"
+prefix = "/data/shop/"
+checks = ["select count(*) > 0 from orders"]
+"#
+
+priv fn with_env(source: str) -> Result<Config, ConfigError> {
+    let env = std.sys.EnvMap.from([("KEY", "id\n"), ("SECRET", "s3cr3t")]) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    provide { std.sys.Env.Fixed(move env) } { try parse_config(source, true) }
+}
+
+priv fn refusal(source: str) -> str { match move with_env(source) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+test "a small configuration, with secrets from the environment" {
+    let .Ok(c) = with_env(MINIMAL) else { assert false; return }
+    assert c.storage.access_key == "id" && c.storage.secret_key == "s3cr3t"
+    assert c.storage.endpoint == "https://acc.r2.cloudflarestorage.com" && c.storage.aws_region == "auto"
+    assert c.backups[0].prefix == "data/shop/" && c.backups[0].max_age_hours == 26 && c.backups[0].checks.len() == 1
+    assert c.schedule == "0 4 * * *" && !c.notify.only_problems
+}
+
+test "mistakes in the configuration name the setting" {
+    assert refusal(MINIMAL.replace("$$KEY", "$$NOPE")) == "the environment variable NOPE is not set"
+    assert refusal(MINIMAL.replace("name =", "nmae =")).contains("unknown setting, \"nmae\"")
+    assert refusal(MINIMAL.replace("[[backup]]", "[backup]")).contains("two brackets")
+    assert refusal(MINIMAL.replace("bucket = \"backups\"", "")).contains("needs \"bucket\"")
+    assert refusal(MINIMAL.replace("bucket = \"backups\"", "bucket = \"a\\noutput = b\"")).contains("line break")
+    assert refusal("[storage").starts_with("line 1")
+}
+
+test "listing" {
+    let page = parse_listing("<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a/b&amp;c.gz</Key><LastModified>2026-12-30T04:00:00.000Z</LastModified><Size>12</Size></Contents><NextContinuationToken>t+/=</NextContinuationToken></ListBucketResult>")
+    assert page.0.len() == 1 && page.0[0].key == "a/b&c.gz" && page.0[0].size == 12 && page.0[0].modified == 1798603200
+    assert page.1 == "t+/="
+    assert encode("a b/ñ+", true) == "a%20b/%C3%B1%2B" && encode("a/b", false) == "a%2Fb"
+}
+
+priv fn at(key: str, size: u64, modified: i64) -> Object { Object { key: key.clone(), size, modified } }
+
+test "a backup is compared with the previous one of its own database" {
+    let .Some(f) = pick([at("d/pg-dump-shop-1767000000-ab.dmp", 90, 5), at("d/pg-dump-blog-1767000009-ab.dmp", 900, 9), at("d/pg-dump-blog-1766000009-cd.dmp", 800, 2), at("d/", 0, 99)]) else { assert false; return }
+    assert f.newest.size == 900 && f.count == 3
+    assert f.previous is .Some(p) && p.size == 800
+    assert family("x/2026-12-30_shop2.sql.gz") == "x/" && family("x/shop2-20261230.sql") == "x/shop2-"
+}
+
+test "stale and shrunken backups are bad before any restore" {
+    let r = Report.new("shop")
+    let old = Object { key: "a", size: 100, modified: 0 }
+    check_listing(mut r, Backup { name: "shop" }, Found { newest: Object { key: "b", size: 40, modified: 1000 }, previous: .Some(old.clone()), count: 2 }, 1000 + 27 * 3600)
+    assert r.verdict == .Bad && r.steps.len() == 2
+    let fine = Report.new("shop")
+    check_listing(mut fine, Backup { name: "shop" }, Found { newest: Object { key: "b", size: 50, modified: 1000 }, previous: .Some(old.clone()), count: 2 }, 2000)
+    assert fine.verdict == .Good
+}
+
+priv fn of(s: str) -> str {
+    let none: Vec<str> = []
+    match sniff(std.bytes.of_str(s).view_of(), none) { .Some(k) => image_for(k), .None => "" }
+}
+
+test "formats are read from the content" {
+    assert of("--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version 16.4 (Debian)\n") == "postgres:16"
+    assert of("-- PostgreSQL database dump\n-- Dumped from database version 9.6.24\n") == "postgres:9.6"
+    assert of("-- PostgreSQL database dump\n-- Dumped from database version 17.2\nCREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;") == "pgvector/pgvector:pg17"
+    assert of("-- MySQL dump 10.13  Distrib 8.0.39, for Linux\n-- Server version\t8.0.39\n") == "mysql:8.0"
+    assert of("/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19  Distrib 10.11.6-MariaDB\n-- Server version\t10.11.6-MariaDB\n") == "mariadb:10.11"
+    assert of("hello") == ""
+    assert packing_of(b"\x1f\x8b\x08") == .Gzip && packing_of(b"\x28\xb5\x2f\xfd") == .Zstd && packing_of(b"P") == .Plain
+    assert mongo_root(["dump/", "dump/shop/", "dump/shop/orders.bson.gz"]) is .Some(a) && a == "dump"
+    assert mongo_root(["shop/orders.bson"]) is .Some(b) && b == "."
+    assert mongo_root(["orders.bson"]).is_none()
+}
+
+priv fn verdict_of(e: Engine, finished: bool, log: str) -> str {
+    try { judge(e, finished, log)?; "good" } catch { Broken { why } => "bad: $why", Blocked { why } => "blocked: $why" }
+}
+
+test "the log of a restore decides who is to blame" {
+    assert verdict_of(.Postgres, true, "") == "good"
+    assert verdict_of(.Postgres, false, "pg_restore: error: could not execute query: ERROR:  role \"app\" does not exist\npg_restore: warning: errors ignored on restore: 1") == "good"
+    assert verdict_of(.Postgres, true, "psql:<stdin>:9: ERROR:  duplicate key value\npsql:<stdin>:12: ERROR:  other") == "bad: the restore failed: duplicate key value (and 1 more error)"
+    assert verdict_of(.Postgres, false, "pg_restore: error: could not execute query: ERROR:  extension \"vector\" is not available").starts_with("blocked: this database uses the extension vector")
+    assert verdict_of(.MySql, false, "ERROR 1064 (42000) at line 3: syntax").starts_with("bad: the restore failed: ERROR 1064")
+    assert verdict_of(.Mongo, false, "Killed") == "bad: the restore stopped: Killed"
+}
+
+test "answers of the checks" {
+    for yes in ["1", "t", "true", "42\n0", "ana"] { assert holds(yes) }
+    for no in ["", "0", "f", "FALSE", "NULL", "0\n5"] { assert !holds(no) }
+}
+
+test "sizes and counts read well" {
+    assert size_text(999) == "999 bytes" && size_text(48200000) == "48.2 MB"
+    assert count_text(1204331) == "1,204,331" && span_text(75) == "1 min 15 s" && span_text(3600) == "1 h"
+    assert plural(1, "row", "rows") == "1 row"
+}
+
+test "messages put problems first and cannot ping anyone" {
+    let good = Report.new("blog")
+    let bad = Report.new("<!channel> shop")
+    bad.miss("failed", "the file is empty")
+    let s = slack_body([good.clone(), bad.clone()])
+    assert s.contains("1 of 2 backups does not work") && s.contains("&lt;!channel&gt;") && !s.contains("<!channel>")
+    assert discord_body([bad.clone()]).contains("\"allowed_mentions\":{\"parse\":[]}")
+    assert headline([good.clone()]) == "Your backup works"
+    assert exit_status([good.clone(), bad]) == 1 && exit_status([good]) == 0
+}
+
+test "email" {
+    let e = Email { to: "Ana <ana@example.com>", from: "backups@example.com", server: "smtp://x", user: "", password: "" }
+    let m = email_text(e, [Report.new("shop")], std.time.Timestamp { ns: 1798603200000000000 })
+    assert m.contains("Date: Wed, 30 Dec 2026 04:00:00 +0000\r\n") && m.contains("Subject: Your backup works\r\n")
+    assert address("Ana <ana@example.com>") == "ana@example.com" && address(" a@b.co ") == "a@b.co"
+}
+
+test "the schedule follows the time zone" {
+    let cron = schedule.CronSchedule.parse("0 4 * * *")?
+    // 04:00 in Bogota is 09:00 UTC
+    assert next_run(cron, time.TimeZone.fixed(-18000, "-05"), 1798603200000000000) is .Some(t) && t == 1798621200000000000
+}
+
+test "discover writes one block per database" {
+    let toml_text = suggest([
+        Object { key: "data/pg-dump-shop-1767000000-a.dmp", size: 10, modified: 1 },
+        Object { key: "data/pg-dump-shop-1767100000-b.dmp", size: 2000, modified: 2 },
+        Object { key: "data/mongo-dump-logs-1767100000-b.tar.gz", size: 10, modified: 2 },
+    ])
+    assert toml_text.contains("# newest: pg-dump-shop-1767100000-b.dmp, 2.0 KB\n[[backup]]\nname = \"shop\"\nprefix = \"data/pg-dump-shop-\"")
+    assert toml_text.contains("name = \"logs\"")
+}
+
+test "arguments" {
+    let a = parse_args(["run", "shop", "--json", "-c", "x.toml"])?
+    assert a.command == "run" && a.rest.len() == 1 && a.json && a.config == "x.toml"
+    assert (try parse_args(["run", "--nope"])).is_err()
+}
+
+test "damaged headers never trap" (seed: u64, mut tape: std.Tape) {
+    let head: Vec<u8> = b"PGDMP\x01\x10\x00\x04\x08\x01"
+    for _ in 0..tape.pick(80) { head.push(tape.pick(256).to_u8()) }
+    head.truncate(tape.pick(head.len() + 1))
+    let names: Vec<str> = []
+    let image = match sniff(head.view_of(), names) { .Some(k) => image_for(k), .None => "none" }
+    assert !image.is_empty()
+    let _ = parse_listing(std.text.from_utf8_lossy(head.view_of()))
+}

@@ -1,0 +1,8 @@
+/// Draws the broken disk of the landing page as a dithered PNG.
+Package {
+    name: "restorecheck_art"
+    src: "."
+    entry: "rc_art.main"
+    deps: [Dep { name: "image", source: .Blood }]
+    caps: [.Fs, .Stdio, .Env]
+}

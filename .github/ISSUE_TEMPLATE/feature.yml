@@ -1,0 +1,10 @@
+name: Request
+description: A database, a storage service, a channel or a check that is missing.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need to check
+      description: Describe your backups and what went unnoticed.
+    validations:
+      required: true

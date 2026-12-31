@@ -1,0 +1,74 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/nikoxx99/restorecheck
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: amd64, name: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64, name: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the version
+        run: grep -q "VERSION: str = \"${GITHUB_REF_NAME#v}\"" cli/main.blood
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and test the image
+        run: |
+          docker buildx build --load -t restorecheck:ci .
+          bash test/image.sh restorecheck:ci
+      - name: Push the image and keep the binary
+        run: |
+          docker tag restorecheck:ci "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+          docker push "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+          docker create --name out restorecheck:ci
+          docker cp out:/usr/local/bin/restorecheck .
+          tar czf restorecheck-linux-${{ matrix.name }}.tar.gz restorecheck LICENSE README.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: restorecheck-linux-${{ matrix.name }}
+          path: restorecheck-linux-*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          v="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create -t "$IMAGE:$v" -t "$IMAGE:latest" "$IMAGE:$v-amd64" "$IMAGE:$v-arm64"
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum restorecheck-linux-*.tar.gz > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes restorecheck-linux-*.tar.gz SHA256SUMS.txt

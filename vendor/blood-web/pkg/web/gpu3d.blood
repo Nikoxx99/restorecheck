@@ -1,0 +1,186 @@
+/// 3D half of `BWGL`: depth, index buffers, multiple targets, typed attributes and async reads.
+/// Mirrors ops 40 and up in `js/blood-gpu.js`.
+namespace web
+
+pub const GPU_BLEND_MAX: u8 = 4u8
+
+pub const GPU_FMT_RGBA8: u32 = 0u32
+pub const GPU_FMT_RGBA16F: u32 = 1u32
+pub const GPU_FMT_RG16F: u32 = 2u32
+pub const GPU_FMT_R16F: u32 = 3u32
+pub const GPU_FMT_RGBA16UI: u32 = 4u32
+pub const GPU_FMT_DEPTH24: u32 = 5u32
+pub const GPU_FMT_R11F: u32 = 7u32
+pub const GPU_FMT_RGBA32F: u32 = 8u32
+pub const GPU_FMT_R8: u32 = 9u32
+
+pub const GPU_NEAREST: u32 = 0u32
+pub const GPU_LINEAR: u32 = 1u32
+pub const GPU_MIPMAP: u32 = 2u32
+
+pub const GPU_T_F32: u32 = 0u32
+pub const GPU_T_I16: u32 = 1u32
+pub const GPU_T_U16: u32 = 2u32
+pub const GPU_T_I8: u32 = 3u32
+pub const GPU_T_U8: u32 = 4u32
+
+/// One vertex attribute. `mode`: 0 as float, 1 normalized, 2 integer.
+@derive(Copy)
+pub struct GpuAttr {
+    pub buf: u32
+    pub loc: u32
+    pub size: u32
+    pub ty: u32
+    pub mode: u32
+    pub stride: u32
+    pub offset: u32
+    pub divisor: u32 = 0u32
+}
+
+pub fn GpuBuf.tex(mut b: GpuBuf, id: u32, w: u32, h: u32, fmt: u32, filter: u32, repeat: bool, px: [u8]) {
+    b.ops.push_byte(40u8)
+    b.push_var(id); b.push_var(w); b.push_var(h); b.push_var(fmt); b.push_var(filter)
+    b.push_var(if repeat { 1u32 } else { 0u32 })
+    b.push_bytes_ref(px)
+    b.count += 1u32
+}
+
+pub fn GpuBuf.update_tex(mut b: GpuBuf, id: u32, x: u32, y: u32, w: u32, h: u32, px: [u8]) {
+    b.ops.push_byte(51u8)
+    b.push_var(id); b.push_var(x); b.push_var(y); b.push_var(w); b.push_var(h)
+    b.push_bytes_ref(px)
+    b.count += 1u32
+}
+
+/// Framebuffer with several color targets and an optional depth texture (0 for none). Leaves it bound.
+pub fn GpuBuf.fbo(mut b: GpuBuf, id: u32, colors: [u32], depth: u32) {
+    b.ops.push_byte(41u8)
+    b.push_var(id)
+    b.push_var(colors.len().to_u32())
+    for i in 0..colors.len() { b.push_var(colors[i]) }
+    b.push_var(depth)
+    b.count += 1u32
+}
+
+pub fn GpuBuf.clear_all(mut b: GpuBuf, color: bool, depth: bool, r: f32, g: f32, bl: f32, a: f32) {
+    b.ops.push_byte(42u8)
+    b.push_var((if color { 1u32 } else { 0u32 }) + (if depth { 2u32 } else { 0u32 }))
+    b.push_f32(r); b.push_f32(g); b.push_f32(bl); b.push_f32(a)
+    b.count += 1u32
+}
+
+pub fn GpuBuf.clear_ui(mut b: GpuBuf, index: u32) {
+    b.ops.push_byte(43u8)
+    b.push_var(index)
+    b.push_var(0u32); b.push_var(0u32); b.push_var(0u32); b.push_var(0u32)
+    b.count += 1u32
+}
+
+/// `depth`: 0 off, 1 less, 2 less-equal, 3 equal, 4 greater. `cull`: 0 none, 1 back, 2 front.
+pub fn GpuBuf.state(mut b: GpuBuf, depth: u32, write: bool, cull: u32, color: bool) {
+    b.ops.push_byte(44u8)
+    b.push_var(depth)
+    b.push_var(if write { 1u32 } else { 0u32 })
+    b.push_var(cull)
+    b.push_var(if color { 1u32 } else { 0u32 })
+    b.count += 1u32
+}
+
+pub fn GpuBuf.index_buffer(mut b: GpuBuf, id: u32, bytes: [u8]) {
+    b.ops.push_byte(46u8)
+    b.push_var(id)
+    b.push_bytes_ref(bytes)
+    b.count += 1u32
+}
+
+/// Reserves an uninitialized buffer so large meshes can arrive in slices. `index` marks an index buffer.
+pub fn GpuBuf.buffer_alloc(mut b: GpuBuf, id: u32, size: u32, index: bool) {
+    b.ops.push_byte(56u8)
+    b.push_var(id); b.push_var(size); b.push_var(if index { 1u32 } else { 0u32 })
+    b.count += 1u32
+}
+
+pub fn GpuBuf.index_update(mut b: GpuBuf, id: u32, offset: u32, bytes: [u8]) {
+    b.ops.push_byte(57u8)
+    b.push_var(id); b.push_var(offset)
+    b.push_bytes_ref(bytes)
+    b.count += 1u32
+}
+
+pub fn GpuBuf.vao(mut b: GpuBuf, id: u32, ibo: u32, attrs: [GpuAttr]) {
+    b.ops.push_byte(45u8)
+    b.push_var(id); b.push_var(ibo); b.push_var(attrs.len().to_u32())
+    for i in 0..attrs.len() {
+        let a = attrs[i]
+        b.push_var(a.buf); b.push_var(a.loc); b.push_var(a.size); b.push_var(a.ty)
+        b.push_var(a.mode); b.push_var(a.stride); b.push_var(a.offset); b.push_var(a.divisor)
+    }
+    b.count += 1u32
+}
+
+/// Cubic RGBA8 volume with mipmaps, trilinear filtering and repeat on every axis.
+pub fn GpuBuf.tex_3d(mut b: GpuBuf, id: u32, n: u32, px: [u8]) {
+    b.ops.push_byte(58u8)
+    b.push_var(id); b.push_var(n)
+    b.push_bytes_ref(px)
+    b.count += 1u32
+}
+
+/// Draws `ranges` = [first index, index count, ...] in one multi-draw. `wide` selects 32-bit indices.
+pub fn GpuBuf.draw_elements(mut b: GpuBuf, vao: u32, mode: u8, wide: bool, ranges: [u32]) {
+    let n = ranges.len() / 2u64
+    if n == 0u64 { return }
+    b.ops.push_byte(47u8)
+    b.push_var(vao)
+    b.ops.push_byte(mode)
+    b.ops.push_byte(if wide { 1u8 } else { 0u8 })
+    b.push_var(n.to_u32())
+    for i in 0..(n * 2u64) { b.push_var(ranges[i]) }
+    b.count += 1u32
+}
+
+pub fn GpuBuf.draw_vao(mut b: GpuBuf, vao: u32, mode: u8, first: u32, count: u32, instances: u32) {
+    b.ops.push_byte(50u8)
+    b.push_var(vao)
+    b.ops.push_byte(mode)
+    b.push_var(first); b.push_var(count); b.push_var(instances)
+    b.count += 1u32
+}
+
+pub fn GpuBuf.mipmap(mut b: GpuBuf, tex: u32) {
+    b.ops.push_byte(48u8)
+    b.push_var(tex)
+    b.count += 1u32
+}
+
+/// Reads one RGBA16UI texel without stalling. Answers `p,<req>,<r>,<g>,<b>,<a>` through `HOST_GPU_MSG`.
+pub fn GpuBuf.read_pixel(mut b: GpuBuf, fbo: u32, attachment: u32, x: u32, y: u32, req: u32) {
+    b.ops.push_byte(49u8)
+    b.push_var(fbo); b.push_var(attachment); b.push_var(x); b.push_var(y); b.push_var(req)
+    b.count += 1u32
+}
+
+/// Answers `i,<float targets>,<max texture>,<renderer>` through `HOST_GPU_MSG`.
+pub fn GpuBuf.info(mut b: GpuBuf) {
+    b.ops.push_byte(52u8)
+    b.count += 1u32
+}
+
+/// Answers `r,<req>` once every program has finished compiling.
+pub fn GpuBuf.programs_ready(mut b: GpuBuf, req: u32) {
+    b.ops.push_byte(53u8)
+    b.push_var(req)
+    b.count += 1u32
+}
+
+pub fn GpuBuf.render_size(mut b: GpuBuf, w: u32, h: u32) {
+    b.ops.push_byte(54u8)
+    b.push_var(w); b.push_var(h)
+    b.count += 1u32
+}
+
+/// Fetches bytes straight into WASM memory; the reply is `HOST_BLOB` with the raw payload.
+/// URLs ending in `.gz.bin` are gunzipped by the browser.
+pub fn Cmds.fetch_bin<Msg>(mut c: Cmds<Msg>, req_id: u32, url: str) {
+    c.push_host_str(CMD_FETCH_BIN, req_id, url)
+}

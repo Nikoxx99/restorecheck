@@ -1,0 +1,12 @@
+/// Writes the static website.
+Package {
+    name: "restorecheck_site"
+    src: "."
+    entry: "rc_site.main"
+    deps: [
+        Dep { name: "web", caps: [] }
+        Dep { name: "web_build", caps: [.Fs, .Stdio] }
+        Dep { name: "md", source: .Blood }
+    ]
+    caps: [.Fs, .Stdio, .Env]
+}

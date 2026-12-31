@@ -1,0 +1,11 @@
+*
+!workspace.blood
+!package.lock
+!scripts/blood.sh
+!cli
+!site
+!edge
+!art
+!vendor
+site/public
+site/content

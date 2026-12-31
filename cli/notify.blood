@@ -1,0 +1,89 @@
+/// Tells people. A channel that fails never hides the result: it is printed and the others still go out.
+namespace restorecheck
+
+pub fn slack_escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+pub fn slack_body(reports: Vec<Report>) -> str {
+    let o = std.json.object()
+    o.push("text", json_str(message(reports, "*", { s => slack_escape(s) })))
+    o.finish().encode()
+}
+
+pub fn discord_escape(s: str) -> str {
+    let out = s.clone()
+    for c in ["\\", "*", "_", "~", "`", "|"] { out = out.replace(c, "\\$c") }
+    out
+}
+
+pub fn discord_body(reports: Vec<Report>) -> str {
+    let o = std.json.object()
+    o.push("content", json_str(clip(message(reports, "**", { s => discord_escape(s) }), 1900)))
+    // a table or database name must not be able to ping anyone
+    let quiet = std.json.object()
+    quiet.push("parse", json_list([]))
+    o.push("allowed_mentions", quiet.finish())
+    o.finish().encode()
+}
+
+pub fn email_text(e: Email, reports: Vec<Report>, now: std.time.Timestamp) -> str {
+    let d = std.time.utc(now)
+    let day = std.time.weekday_short(std.time.weekday(d.date))
+    let date = "$day, ${d.date.day.to_u64()} ${std.time.month_short(d.date.month)} ${d.date.year} ${std.time.format_civil(d, "%H:%M:%S")} +0000"
+    let out = "From: ${e.from}\r\nTo: ${e.to}\r\nSubject: ${headline(reports)}\r\nDate: $date\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\nAuto-Submitted: auto-generated\r\n\r\n"
+    for r in reports { out.push(render(r, Paint { on: false }).replace("\n", "\r\n")); out.push("\r\n") }
+    out
+}
+
+priv fn post(url: str, body: str) needs { std.sys.Process } fails { Blocked } {
+    let o = curl("url = \"${curl_value(url)}\"\nheader = \"content-type: application/json\"\ndata-raw = \"${curl_value(body)}\"\nretry = 3\nwrite-out = \"\\n%{http_code}\"\n", 60)?
+    let code = last_line(o.stdout)
+    if !ok(o) || !code.starts_with("2") { fail Blocked { why: if code.is_empty() || code == "000" { "no answer" } else { "it answered HTTP $code" } } }
+}
+
+/// `Name <a@b.co>` gives `a@b.co`.
+pub fn address(s: str) -> str { between(s, "<", ">").unwrap_or(s.trim().clone()) }
+
+priv fn mail(e: Email, body: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Blocked } {
+    let dir = work_dir()?
+    defer clean(dir)
+    let file = "$dir/mail"
+    std.sys.write_text(file, body) catch { std.sys.IoError { kind, .. } => fail Blocked { why: "could not write the message: ${kind.message()}" } }
+    let options = "url = \"${curl_value(e.server)}\"\nmail-from = \"${curl_value(address(e.from))}\"\nupload-file = \"${curl_value(file)}\"\n"
+    for to in e.to.split(",") { if !to.trim().is_empty() { options.push("mail-rcpt = \"${curl_value(address(to))}\"\n") } }
+    // a password never travels in the clear
+    if !e.password.is_empty() { options.push("ssl-reqd\nuser = \"${curl_value(e.user)}:${curl_value(e.password)}\"\n") }
+    let o = curl(options, 60)?
+    if !ok(o) { fail Blocked { why: last_line(o.stderr) } }
+}
+
+priv fn beat(url: str) needs { std.sys.Process } fails { Blocked } {
+    let o = curl("url = \"${curl_value(url)}\"\noutput = \"/dev/null\"\nfail\nretry = 3\n", 60)?
+    if !ok(o) { fail Blocked { why: last_line(o.stderr) } }
+}
+
+/// Reports a channel that failed.
+priv fn went(name: str, result: Result<(), Blocked>) -> bool needs { std.sys.Stdio } {
+    if result is .Err(e) {
+        std.sys.Stdio.eprintln("restorecheck: could not notify $name: ${e.why}")
+        return false
+    }
+    true
+}
+
+/// Sends the result everywhere it is configured to go. False when a channel failed.
+pub fn notify(n: Notify, reports: Vec<Report>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let all_good = true
+    for r in reports { if r.verdict != .Good { all_good = false } }
+    let sent = true
+    if !(all_good && n.only_problems) {
+        if !n.slack.is_empty() && !went("Slack", try post(n.slack, slack_body(reports))) { sent = false }
+        if !n.discord.is_empty() && !went("Discord", try post(n.discord, discord_body(reports))) { sent = false }
+        if n.email is .Some(e) {
+            let body = email_text(e, reports, std.sys.Clock.wall())
+            if !went("by email", try mail(e, body)) { sent = false }
+        }
+    }
+    // the ping is a heartbeat: silence means a bad backup, or that restorecheck itself is down
+    if all_good && !n.ping.is_empty() && !went("the ping address", try beat(n.ping)) { sent = false }
+    sent
+}

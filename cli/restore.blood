@@ -1,0 +1,309 @@
+/// Restores a backup into a throwaway container without network and reads what came out.
+namespace restorecheck
+
+/// The backup itself is broken.
+pub struct Broken { pub why: str }
+
+pub const LABEL: str = "restorecheck"
+
+pub struct Sandbox {
+    pub container: str
+    pub engine: Engine
+    /// Seconds left for each step.
+    pub timeout_s: u64
+}
+
+pub struct TableCount { pub database: str, pub table: str, pub rows: u64 }
+
+/// Runs a shell script with positional arguments; nothing is pasted into the script text.
+pub fn sh(script: str, args: Vec<str>, timeout_s: u64) -> std.sys.Output needs { std.sys.Process } fails { Blocked } {
+    let argv: Vec<str> = ["-c", script.clone(), "restorecheck"]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = move argv
+    std.sys.timeout(mut cmd, timeout_s * 1000000000)
+    std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail Blocked { why: "could not run a shell: ${kind.message()}" } }
+}
+
+pub fn ok(o: std.sys.Output) -> bool { !o.timed_out && o.status == .Code(0) }
+
+priv fn last_line(s: str) -> str {
+    let last = ""
+    for l in s.lines() { if !l.trim().is_empty() { last = l.trim().clone() } }
+    clip(last, 300)
+}
+
+// ---- reading the file
+
+priv const UNPACK: str = r#"unpack() { case "$1" in gzip) gzip -dc <"$2" ;; zstd) zstd -dcq <"$2" ;; *) cat "$2" ;; esac; }
+"#
+
+pub fn packing_word(p: Packing) -> str { match p { .Gzip => "gzip", .Zstd => "zstd", .Plain => "plain" } }
+
+/// The first bytes of the unpacked file.
+pub fn read_head(path: str, p: Packing, bytes: u64) -> Vec<u8> needs { std.sys.Process } fails { Blocked } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "${UNPACK}unpack \"$$1\" \"$$2\" 2>/dev/null | head -c \"$$3\"", "restorecheck", packing_word(p), path.clone(), "$bytes"]
+    std.sys.timeout(mut cmd, 120000000000)
+    let o = std.sys.run_bytes(cmd, bytes + 1) catch { std.sys.IoError { kind, .. } => fail Blocked { why: "could not read the file: ${kind.message()}" } }
+    move o.stdout
+}
+
+/// Unpacks the whole file once. A cut or damaged file fails here, before any container starts.
+pub fn read_through(path: str, p: Packing, timeout_s: u64) -> str needs { std.sys.Process } fails { Blocked, Broken } {
+    let script = "${UNPACK}{ unpack \"$$1\" \"$$2\" 2>\"$$2.err\"; echo $$? >\"$$2.st\"; } | tail -c 2048; read -r st <\"$$2.st\"; head -c 400 \"$$2.err\" >&2; exit \"$$st\""
+    let o = sh(script, [packing_word(p), path.clone()], timeout_s)?
+    if o.status == .Code(127) { fail Blocked { why: "${packing_word(p)} is not installed" } }
+    if o.timed_out { fail Blocked { why: "unpacking took longer than timeout_minutes" } }
+    if !ok(o) {
+        let said = o.stderr.replace("gzip: ", "").replace("zstd: ", "").replace("stdin: ", "").replace("/*stdin*\\ : ", "")
+        fail Broken { why: "the file does not unpack: ${last_line(said)}" }
+    }
+    o.stdout.clone()
+}
+
+pub fn tar_names(path: str, p: Packing) -> Vec<str> needs { std.sys.Process } fails { Blocked } {
+    let o = sh("${UNPACK}unpack \"$$1\" \"$$2\" 2>/dev/null | tar -t 2>/dev/null | head -n 2000", [packing_word(p), path.clone()], 600)?
+    [l.trim().clone() for l in o.stdout.lines() if !l.trim().is_empty()]
+}
+
+/// Free bytes where backups are downloaded.
+pub fn free_space(dir: str) -> u64 needs { std.sys.Process } fails { Blocked } {
+    let o = sh(r#"df -Pk "$1" | awk 'NR==2 {print $4}'"#, [dir.clone()], 30)?
+    let kb = std.num.parse_u64(o.stdout.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return std.u64.MAX }
+    kb * 1024
+}
+
+// ---- the container
+
+pub fn docker_ready() needs { std.sys.Process } fails { Blocked } {
+    let o = sh("docker version --format '{{.Server.Version}}'", [], 30)?
+    if !ok(o) {
+        let why = if o.stderr.contains("not found") { "the docker command is not installed" }
+            else if o.stderr.contains("ermission denied") { "no permission to use Docker: ${last_line(o.stderr)}" }
+            else { "Docker does not answer; is /var/run/docker.sock mounted?" }
+        fail Blocked { why }
+    }
+}
+
+/// Removes containers a killed run left behind.
+pub fn sweep() needs { std.sys.Process } {
+    let _ = sh(r#"ids=$(docker ps -aq --filter "label=$1"); [ -z "$ids" ] || docker rm -fv $ids"#, [LABEL.clone()], 120) catch { Blocked { .. } => return }
+}
+
+pub fn remove(name: str) needs { std.sys.Process } {
+    let _ = sh(r#"docker rm -fv "$1""#, [name.clone()], 120) catch { Blocked { .. } => return }
+}
+
+pub fn pull(image: str) needs { std.sys.Process } fails { Blocked } {
+    let o = sh(r#"docker image inspect "$1" >/dev/null 2>&1 || docker pull -q "$1""#, [image.clone()], 1800)?
+    if !ok(o) { fail Blocked { why: "could not download the image $image: ${last_line(o.stderr)}" } }
+}
+
+/// Starts the server with no network. `timeout` ends it, and `--rm` deletes its data, even if we get killed.
+pub fn start(name: str, engine: Engine, image: str, memory: str, timeout_s: u64) -> Sandbox needs { std.sys.Process, std.sys.Clock } fails { Blocked } {
+    let argv: Vec<str> = [name.clone(), image.clone(), memory.clone(), "${timeout_s + 300}", LABEL.clone()]
+    let server: Vec<str> = match engine {
+        .Postgres => ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off", "-c", "synchronous_commit=off", "-c", "max_wal_size=4GB"],
+        .MySql => ["mysqld", "--skip-log-bin", "--innodb-flush-log-at-trx-commit=0", "--max-allowed-packet=1G"],
+        .MariaDb => ["mariadbd", "--skip-log-bin", "--innodb-flush-log-at-trx-commit=0", "--max-allowed-packet=1G"],
+        .Mongo => ["mongod", "--bind_ip", "127.0.0.1"],
+    }
+    for a in server { argv.push(a.clone()) }
+    let script = r#"name=$1 image=$2 memory=$3 life=$4 label=$5; shift 5
+docker run -d --rm --name "$name" --label "$label" --network none ${memory:+--memory "$memory"} \
+  -e POSTGRES_USER=restorecheck -e POSTGRES_HOST_AUTH_METHOD=trust \
+  -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 \
+  --entrypoint timeout "$image" "$life" docker-entrypoint.sh "$@""#
+    let o = sh(script, argv, 180)?
+    if !ok(o) { fail Blocked { why: "the container did not start: ${last_line(o.stderr)}" } }
+    let box = Sandbox { container: name.clone(), engine, timeout_s }
+    let probe = match engine {
+        // the entrypoint first runs a private server that only listens on its socket
+        .Postgres => "pg_isready -q -h 127.0.0.1 -U restorecheck",
+        .MySql => "mysqladmin ping -h 127.0.0.1 -uroot --silent",
+        .MariaDb => "$$(command -v mariadb-admin || echo mysqladmin) ping -h 127.0.0.1 -uroot --silent",
+        .Mongo => "$$(command -v mongosh || echo mongo) --quiet --eval 'db.runCommand({ping: 1}).ok'",
+    }
+    let t = std.time.Timer.start()
+    while t.elapsed_ms() < 240000 {
+        if ok(inside(box, probe, [], 30)?) { return box }
+        let alive = sh(r#"docker inspect -f '{{.State.Running}}' "$1""#, [name.clone()], 30)?
+        if alive.stdout.trim() != "true" { fail Blocked { why: "$image stopped while starting; try another \"image\" or more \"memory\"" } }
+        std.time.sleep(std.time.millis(400))
+    }
+    fail Blocked { why: "$image was not ready after 4 min" }
+}
+
+/// Runs a script inside the container.
+pub fn inside(box: Sandbox, script: str, args: Vec<str>, timeout_s: u64) -> std.sys.Output needs { std.sys.Process } fails { Blocked } {
+    let argv: Vec<str> = [box.container.clone(), script.clone()]
+    for a in args { argv.push(a.clone()) }
+    sh(r#"c=$1 s=$2; shift 2; exec docker exec "$c" sh -c "$s" restorecheck "$@""#, argv, timeout_s)?
+}
+
+// ---- restoring
+
+priv const MYSQL: str = r#"m=$(command -v mariadb || command -v mysql); "#
+priv const MONGO: str = r#"m=$(command -v mongosh || command -v mongo); "#
+
+/// The folder of a tar archive that holds one folder per database.
+pub fn mongo_root(names: Vec<str>) -> Option<str> {
+    for n in names {
+        if !n.ends_with(".bson") && !n.ends_with(".bson.gz") { continue }
+        let parts = [p.clone() for p in n.split("/") if !p.is_empty() && p != "."]
+        if parts.len() < 2 { return .None }
+        parts.truncate(parts.len() - 2)
+        return .Some(if parts.is_empty() { "." } else { std.text.join(parts, "/") })
+    }
+    .None
+}
+
+/// Errors a restore on a clean server always gives, and that do not lose data.
+priv fn harmless(line: str) -> bool {
+    (line.contains("role \"") && (line.contains("does not exist") || line.contains("already exists")))
+        || line.contains("schema \"public\" already exists")
+        || line.contains("unrecognized configuration parameter")
+}
+
+/// Errors that come from the server image and say nothing about the backup. Returns what to do.
+pub fn image_problem(line: str) -> Option<str> {
+    if line.contains("is not available") && line.contains("extension \"") {
+        let name = between(line, "extension \"", "\"").unwrap_or("?")
+        return .Some("this database uses the extension $name; set \"image\" to one that includes it")
+    }
+    if line.contains("extension control file") || line.contains("could not access file \"") {
+        return .Some("this database uses an extension the image does not include; set \"image\" to one that does")
+    }
+    if line.contains("invalid locale name") || line.contains("could not create locale") { return .Some("the image lacks the locale of this database; set \"image\" to one that has it") }
+    if line.contains("unsupported version (") { return .Some("the dump comes from a newer pg_dump; set \"image\" to a newer PostgreSQL") }
+    if line.contains("Unknown collation") || line.contains("Unknown storage engine") || line.contains("is not loaded") {
+        return .Some("the server in the image is older or different from yours (${clip(line, 160)}); set \"image\"")
+    }
+    if line.contains("No space left on device") { return .Some("the disk filled up while restoring") }
+    .None
+}
+
+/// Judges what the restore tool said: nothing wrong, a broken backup, or an image that does not fit.
+pub fn judge(engine: Engine, finished: bool, stderr: str) -> () fails { Blocked, Broken } {
+    let first = ""
+    let errors: u64 = 0
+    let excused = false
+    for raw in stderr.lines() {
+        let line = raw.trim()
+        let is_error = match engine {
+            .Postgres => line.contains("ERROR: ") || line.contains("FATAL: ") || line.contains("PANIC: ") || line.contains("error: "),
+            .MySql | .MariaDb => line.starts_with("ERROR"),
+            .Mongo => line.contains("Failed: ") || line.contains("error restoring") || line.contains("corruption"),
+        }
+        if !is_error { continue }
+        if image_problem(line) is .Some(why) { fail Blocked { why } }
+        if engine == .Postgres && harmless(line) { excused = true; continue }
+        errors += 1
+        if first.is_empty() { first = line.clone() }
+    }
+    if errors > 0 {
+        let more = if errors > 1 { " (and ${plural(errors - 1, "more error", "more errors")})" } else { "" }
+        fail Broken { why: "the restore failed: ${clip(tidy(first), 300)}$more" }
+    }
+    if finished { return }
+    if excused { return }
+    fail Broken { why: "the restore stopped: ${last_line(stderr)}" }
+}
+
+/// Drops the prefixes of `psql` and `pg_restore` in front of the message itself.
+pub fn tidy(line: str) -> str {
+    for mark in ["ERROR:  ", "FATAL:  ", "PANIC:  ", "error: "] {
+        let at = line.find(mark) catch { NotFound { .. } => continue }
+        return line[at + mark.len()..line.len()].clone()
+    }
+    line.clone()
+}
+
+pub fn restore(box: Sandbox, path: str, p: Packing, format: Format, names: Vec<str>) needs { std.sys.Process } fails { Blocked, Broken } {
+    let root = ""
+    if format == .MongoFolder {
+        match mongo_root(names) {
+            .Some(r) => root = r.clone(),
+            .None => fail Blocked { why: "the archive has collections outside a database folder; pack the whole output of mongodump" },
+        }
+    }
+    let prepare = match box.engine {
+        .Postgres => "createdb -U restorecheck -T template0 restored",
+        .MySql | .MariaDb => "$MYSQL\"$$m\" -uroot -e 'CREATE DATABASE restored'",
+        .Mongo => "mkdir -p /tmp/restored",
+    }
+    let ready = inside(box, prepare, [], 120)?
+    if !ok(ready) { fail Blocked { why: "could not prepare the server: ${last_line(ready.stderr)}" } }
+    let load = match format {
+        .PgCustom | .PgTar => "pg_restore -U restorecheck -d restored --no-owner --no-acl",
+        .PgSql => "psql -X -q -U restorecheck -d restored",
+        // reloading the grants of a full dump would lock us out
+        .MySql | .MariaDb => "${MYSQL}LC_ALL=C sed -e '/^FLUSH PRIVILEGES/d' -e '/^.\\*! *FLUSH PRIVILEGES/d' | \"$$m\" -uroot restored",
+        .MongoArchive => "mongorestore --quiet --archive",
+        .MongoFolder => "tar -x -C /tmp/restored && cd /tmp/restored/\"$$1\" && if find . -name '*.bson.gz' | grep -q .; then mongorestore --quiet --gzip .; else mongorestore --quiet .; fi",
+    }
+    let script = "${UNPACK}unpack \"$$1\" \"$$2\" 2>/dev/null | docker exec -i \"$$3\" sh -c \"$$4\" restorecheck \"$$5\" >/dev/null 2>\"$$2.err\"; st=$$?; { head -c 200000 \"$$2.err\"; echo; tail -c 4000 \"$$2.err\"; } >&2; exit $$st"
+    let o = sh(script, [packing_word(p), path.clone(), box.container.clone(), load, root], box.timeout_s)?
+    if o.timed_out { fail Blocked { why: "the restore took longer than timeout_minutes" } }
+    // the tail repeats a short error log; count each line once
+    let seen: Set<str> = Set.new<str>()
+    let unique: Vec<str> = []
+    for l in o.stderr.lines() { if seen.insert(l.clone()) { unique.push(l.clone()) } }
+    judge(box.engine, ok(o), std.text.join(unique, "\n"))?
+}
+
+// ---- looking inside
+
+/// Reads every row of every table, so damaged pages and indexes show up here.
+pub fn count_rows(box: Sandbox) -> Vec<TableCount> needs { std.sys.Process } fails { Blocked, Broken } {
+    let script = match box.engine {
+        .Postgres => r#"set -e
+psql -X -At -U restorecheck -d postgres -c "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn AND datname <> 'restorecheck' ORDER BY 1" | while IFS= read -r db; do
+export PGDATABASE="$db"
+psql -X -q -At -F "$(printf '\t')" -U restorecheck -v ON_ERROR_STOP=1 -v db="$db" <<'SQL'
+SELECT format('SELECT %L, %L, count(*) FROM %I.%I', :'db', CASE WHEN n.nspname = 'public' THEN c.relname ELSE n.nspname || '.' || c.relname END, n.nspname, c.relname)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'r' AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')
+ORDER BY 1 \gexec
+SQL
+done"#,
+        .MySql | .MariaDb => r#"m=$(command -v mariadb || command -v mysql); "$m" -uroot -N -B -r -e "SELECT CONCAT('SELECT ', QUOTE(table_schema), ', ', QUOTE(table_name), ', COUNT(*) FROM \`', REPLACE(table_schema, '\`', '\`\`'), '\`.\`', REPLACE(table_name, '\`', '\`\`'), '\`;') FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema') ORDER BY 1" > /tmp/count.sql && "$m" -uroot -N -B -r < /tmp/count.sql"#,
+        .Mongo => r#"m=$(command -v mongosh || command -v mongo); "$m" --quiet --eval 'db.adminCommand({listDatabases: 1}).databases.map(d => d.name).filter(n => !["admin", "config", "local"].includes(n)).forEach(n => { const d = db.getSiblingDB(n); d.getCollectionInfos({type: "collection"}).map(c => c.name).filter(c => !c.startsWith("system.")).forEach(c => print([n, c, d.getCollection(c).countDocuments({})].join("\t"))) })'"#,
+    }
+    let o = inside(box, script, [], box.timeout_s)?
+    if o.timed_out { fail Blocked { why: "reading the tables took longer than timeout_minutes" } }
+    if !ok(o) { fail Broken { why: "a restored table cannot be read: ${tidy(last_line(o.stderr))}" } }
+    parse_counts(o.stdout)
+}
+
+pub fn parse_counts(s: str) -> Vec<TableCount> {
+    let out: Vec<TableCount> = []
+    for l in s.lines() {
+        let cells = l.split("\t")
+        if cells.len() != 3 { continue }
+        let rows = std.num.parse_u64(cells[2].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        out.push(TableCount { database: cells[0].clone(), table: cells[1].clone(), rows })
+    }
+    out
+}
+
+/// A check passes when its first value is there and is not zero, false or null.
+pub fn holds(answer: str) -> bool {
+    let first = answer.trim()
+    for i in 0..first.len() { if first.byte(i) == '\n' || first.byte(i) == '\t' { return holds(first[0..i]) } }
+    match std.text.ascii_lower_str(first) { "" | "0" | "f" | "false" | "null" | "undefined" => false, _ => true }
+}
+
+pub fn ask(box: Sandbox, database: str, query: str) -> str needs { std.sys.Process } fails { Blocked, Broken } {
+    let script = match box.engine {
+        .Postgres => r#"psql -X -q -At -U restorecheck -d "$1" -v ON_ERROR_STOP=1 -c "$2""#,
+        .MySql | .MariaDb => "$MYSQL\"$$m\" -uroot -N -B \"$$1\" -e \"$$2\"",
+        .Mongo => "$MONGO\"$$m\" --quiet \"$$1\" --eval \"$$2\"",
+    }
+    let o = inside(box, script, [database.clone(), query.clone()], box.timeout_s)?
+    if o.timed_out { fail Blocked { why: "a check took longer than timeout_minutes" } }
+    if !ok(o) { fail Broken { why: tidy(last_line(o.stderr)) } }
+    o.stdout.trim().clone()
+}

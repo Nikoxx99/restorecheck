@@ -1,0 +1,12 @@
+/// Restores the newest database backup into a throwaway container and says whether it works.
+Package {
+    name: "restorecheck"
+    version: "0.1.0"
+    src: "."
+    entry: "restorecheck.main"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+}

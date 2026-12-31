@@ -1,0 +1,211 @@
+/// The command line and the nightly loop.
+namespace restorecheck
+
+pub const VERSION: str = "0.1.0"
+
+priv const HELP: str = r#"restorecheck: restores your newest database backup and tells you whether it works
+
+usage
+  restorecheck file PATH...      check backup files on this machine; no configuration needed
+  restorecheck run [NAME...]     check the configured backups now, or only those named
+  restorecheck serve             check them on schedule
+  restorecheck discover [PREFIX] find backups in the bucket and write their configuration
+  restorecheck test-notify       send a sample message to every channel
+
+options
+  -c, --config PATH   configuration file (default: restorecheck.toml)
+  --image IMAGE       with "file": the database image to restore into
+  --json              print the result as JSON
+  --quiet             with "run": do not notify
+  -h, --help          this help
+  -V, --version       the version
+
+The configuration can also travel in the RESTORECHECK_CONFIG variable.
+Exit status: 0 every backup is good, 1 a backup is bad, 2 something could not be checked.
+https://restorecheck.nicodelatam.com
+"#
+
+pub struct Args {
+    pub command: str = ""
+    pub rest: Vec<str> = []
+    pub config: str = "restorecheck.toml"
+    pub image: str = ""
+    pub json: bool = false
+    pub quiet: bool = false
+}
+
+pub struct Usage { pub why: str }
+
+pub fn parse_args(argv: Vec<str>) -> Args fails { Usage } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let x = argv[i].clone()
+        i += 1
+        if x == "-c" || x == "--config" || x == "--image" {
+            if i >= argv.len() { fail Usage { why: "$x needs a value" } }
+            if x == "--image" { a.image = argv[i].clone() } else { a.config = argv[i].clone() }
+            i += 1
+        } else if x == "--json" { a.json = true }
+        else if x == "--quiet" { a.quiet = true }
+        else if x == "-h" || x == "--help" { a.command = "help" }
+        else if x == "-V" || x == "--version" { a.command = "version" }
+        else if x.starts_with("-") { fail Usage { why: "there is no option $x" } }
+        else if a.command.is_empty() { a.command = x }
+        else { a.rest.push(x) }
+    }
+    if a.image.starts_with("-") { fail Usage { why: "--image needs an image name" } }
+    a
+}
+
+priv fn load(a: Args, need_backups: bool) -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let source = match std.sys.Env.var_non_empty("RESTORECHECK_CONFIG") {
+        .Some(s) => s,
+        .None => std.sys.Fs.read_text(a.config) catch {
+            std.sys.IoError { .. } => fail ConfigError { why: "cannot read ${a.config}; pass another one with --config" },
+            std.Malformed { .. } => fail ConfigError { why: "${a.config} is not UTF-8 text" },
+        },
+    }
+    parse_config(source, need_backups)?
+}
+
+priv fn paint() -> Paint needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("NO_COLOR").is_some() { return Paint { on: false } }
+    Paint { on: std.sys.Env.var("TERM").unwrap_or("dumb") != "dumb" }
+}
+
+pub fn exit_status(reports: Vec<Report>) -> u8 {
+    let status: u8 = 0
+    for r in reports {
+        if r.verdict == .Bad { return 1 }
+        if r.verdict == .Unchecked { status = 2 }
+    }
+    status
+}
+
+priv fn show(a: Args, reports: Vec<Report>) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if a.json {
+        std.sys.Stdio.write_out("${json_list([report_json(r) for r in reports]).encode()}\n")?
+    } else { for r in reports { std.sys.Stdio.write_out("${render(r, paint())}\n")? } }
+}
+
+priv fn check_all(cfg: Config, only: Vec<str>) -> Vec<Report> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    [check_backup(cfg.storage, b) for b in cfg.backups if only.is_empty() || only.contains(b.name)]
+}
+
+priv fn run_files(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Usage } {
+    if a.rest.is_empty() { fail Usage { why: "say which file to check" } }
+    let reports = [check_path(p, Backup { name: base_name(p), image: a.image.clone() }) for p in a.rest]
+    show(a, reports)?
+    exit_status(reports)
+}
+
+priv fn run_once(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, ConfigError, Usage } {
+    let cfg = load(a, true)?
+    for name in a.rest {
+        let there = false
+        for b in cfg.backups { if b.name == name { there = true } }
+        if !there { fail Usage { why: "no backup is called \"$name\"" } }
+    }
+    let reports = check_all(cfg, a.rest)
+    show(a, reports)?
+    let told = a.quiet || notify(cfg.notify, reports)
+    let status = exit_status(reports)
+    if status == 0 && !told { 2 } else { status }
+}
+
+/// The next time the schedule matches in the given zone, in nanoseconds since 1970.
+pub fn next_run(cron: schedule.CronSchedule, zone: time.TimeZone, now_ns: i64) -> Option<i64> {
+    cron.next_after_with_offset(now_ns, { t => zone.offset_at(t / 1000000000).offset_secs }, .ShiftForward, .First)
+}
+
+priv fn serve(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, ConfigError } {
+    let cfg = load(a, true)?
+    let cron = schedule.CronSchedule.parse(cfg.schedule) catch { schedule.CronError { .. } => fail ConfigError { why: "\"schedule\" is not a cron expression like \"0 4 * * *\"" } }
+    let zone = if cfg.timezone == "UTC" { time.TimeZone.utc() } else {
+        time.load_system(cfg.timezone) catch { _ => fail ConfigError { why: "there is no time zone called \"${cfg.timezone}\"" } }
+    }
+    sweep()
+    while true {
+        let .Some(at) = next_run(cron, zone, std.sys.Clock.wall().ns) else { fail ConfigError { why: "\"schedule\" never happens" } }
+        let when = std.time.format_civil(zone.date_time_at(std.time.Timestamp { ns: at }), "%Y-%m-%d %H:%M")
+        std.sys.Stdio.write_out("next check: $when ${cfg.timezone}, ${plural(cfg.backups.len(), "backup", "backups")}\n")?
+        // short naps follow the wall clock through suspends and clock changes
+        while std.sys.Clock.wall().ns < at { std.time.sleep(std.time.seconds(std.num.clamp((at - std.sys.Clock.wall().ns) / 1000000000 + 1, 1, 30))) }
+        let reports = check_all(cfg, [])
+        show(a, reports)?
+        let _ = notify(cfg.notify, reports)
+    }
+    0
+}
+
+/// One `[[backup]]` per family of keys, ready to paste.
+pub fn suggest(objects: Vec<Object>) -> str {
+    let order: Vec<str> = []
+    let newest: Map<str, Object> = Map.new<str, Object>()
+    for o in objects {
+        if o.key.ends_with("/") { continue }
+        let f = family(o.key)
+        match newest.get_view(f) {
+            .Some(seen) => { if seen.modified >= o.modified { continue } }
+            .None => order.push(f.clone()),
+        }
+        let _ = newest.insert(f, o.clone())
+    }
+    let out = ""
+    let used: Vec<str> = []
+    for f in order {
+        let .Some(o) = newest.lookup(f) else { continue }
+        let label = base_name(f)
+        while !label.is_empty() && (label.ends_with("-") || label.ends_with("_") || label.ends_with(".")) { label = label[0..label.len() - 1].clone() }
+        for start in ["pg-dump-", "mysql-dump-", "mariadb-dump-", "mongo-dump-"] { if label.starts_with(start) && label.len() > start.len() { label = label[start.len()..label.len()].clone() } }
+        if label.is_empty() { label = "backup" }
+        let name = label.clone()
+        let n: u64 = 2
+        while used.contains(name) { name = "$label-$n"; n += 1 }
+        used.push(name.clone())
+        out.push("# newest: ${base_name(o.key).replace("\n", " ")}, ${size_text(o.size)}\n[[backup]]\nname = ${toml.format_toml_string(name)}\nprefix = ${toml.format_toml_string(f)}\n\n")
+    }
+    out
+}
+
+priv fn discover(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ConfigError, Blocked } {
+    let cfg = load(a, false)?
+    let objects = list_objects(cfg.storage, if a.rest.is_empty() { "" } else { a.rest[0].clone() })?
+    if objects.is_empty() { std.sys.Stdio.eprintln("restorecheck: nothing there"); return 2 }
+    std.sys.Stdio.write_out(suggest(objects))?
+    0
+}
+
+priv fn test_notify(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ConfigError } {
+    let cfg = load(a, false)?
+    let r = Report.new("sample")
+    r.engine = "PostgreSQL"
+    r.tables = [TableCount { database: "sample", table: "sample", rows: 1 }]
+    r.pass("sample", "this is a test message from restorecheck")
+    cfg.notify.only_problems = false
+    if notify(cfg.notify, [r]) { 0 } else { 2 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = parse_args(std.os.args())?
+            match a.command {
+                "file" => run_files(a)?,
+                "run" => run_once(a)?,
+                "serve" => serve(a)?,
+                "discover" => discover(a)?,
+                "test-notify" => test_notify(a)?,
+                "version" => { std.sys.Stdio.write_out("restorecheck $VERSION\n")?; 0 }
+                "help" | "" => { std.sys.Stdio.write_out(HELP)?; 0 }
+                _ => fail Usage { why: "there is no command ${a.command}" },
+            }
+        } catch {
+            Usage { why } => { std.sys.Stdio.eprintln("restorecheck: $why (--help shows the options)"); 2 }
+            ConfigError { why } => { std.sys.Stdio.eprintln("restorecheck: $why"); 2 }
+            Blocked { why } => { std.sys.Stdio.eprintln("restorecheck: $why"); 2 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("restorecheck: could not write to $path"); 2 }
+        }
+    }
+}

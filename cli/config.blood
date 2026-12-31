@@ -1,0 +1,229 @@
+/// The TOML configuration: where the backups live, what to expect from each one and who hears about it.
+namespace restorecheck
+
+pub struct ConfigError { pub why: str }
+
+/// An S3 bucket, or anything that speaks its API.
+pub struct Storage {
+    pub endpoint: str
+    pub aws_region: str
+    pub bucket: str
+    pub access_key: str
+    pub secret_key: str
+    pub session_token: str
+}
+
+pub struct Email {
+    pub to: str
+    pub from: str
+    pub server: str
+    pub user: str
+    pub password: str
+}
+
+pub struct Notify {
+    pub only_problems: bool = false
+    pub slack: str = ""
+    pub discord: str = ""
+    pub ping: str = ""
+    pub email: Option<Email> = .None
+}
+
+/// One database whose newest backup gets restored.
+pub struct Backup {
+    pub name: str
+    pub prefix: str = ""
+    pub image: str = ""
+    pub database: str = ""
+    pub max_age_hours: u64 = 26
+    pub max_shrink: u64 = 50
+    pub min_tables: u64 = 1
+    pub min_rows: u64 = 1
+    pub checks: Vec<str> = []
+    pub memory: str = ""
+    pub timeout_minutes: u64 = 60
+}
+
+pub struct Config {
+    pub schedule: str
+    pub timezone: str
+    pub storage: Storage
+    pub notify: Notify
+    pub backups: Vec<Backup>
+}
+
+priv fn bad(why: str) -> ConfigError { ConfigError { why: why.clone() } }
+
+/// `$NAME` and `${NAME}` stand for an environment variable, so secrets stay out of the file.
+pub fn expand(raw: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    if raw.len() < 2 || raw.byte(0) != '$' { return raw.clone() }
+    let name = if raw.byte(1) == '{' && raw.ends_with("}") { raw[2..raw.len() - 1].clone() } else { raw[1..raw.len()].clone() }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let word = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !word { return raw.clone() }
+    }
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim().clone(),
+        .None => fail bad("the environment variable $name is not set"),
+    }
+}
+
+priv fn known(t: toml.Value, place: str, keys: [str]) fails { ConfigError } {
+    if t is .Table(entries) {
+        for e in entries {
+            let ok = false
+            for k in keys { if e.key == k { ok = true } }
+            if !ok { fail bad("$place has an unknown setting, \"${e.key}\"") }
+        }
+    }
+}
+
+priv fn text(t: toml.Value, place: str, key: str, fallback: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    match t.get(key) {
+        .None => fallback.clone(),
+        .Some(v) => match v {
+            .Str(s) => expand(s)?,
+            _ => fail bad("$place: \"$key\" must be text in quotes"),
+        },
+    }
+}
+
+priv fn needed(t: toml.Value, place: str, key: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    let v = text(t, place, key, "")?
+    if v.is_empty() { fail bad("$place needs \"$key\"") }
+    v
+}
+
+priv fn whole(t: toml.Value, place: str, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    match t.get(key) {
+        .None => fallback,
+        .Some(v) => match v {
+            .Int(n) => if n < 0 { fail bad("$place: \"$key\" cannot be negative") } else { n.to_u64() },
+            _ => fail bad("$place: \"$key\" must be a whole number"),
+        },
+    }
+}
+
+/// A line break inside a value could add options to the `curl` configuration it ends up in.
+priv fn one_line(place: str, values: [str]) fails { ConfigError } {
+    for v in values {
+        for i in 0..v.len() { if v.byte(i) < 32 { fail bad("$place has a value with a line break or a control character") } }
+    }
+}
+
+priv fn read_storage(t: toml.Value) -> Storage needs { std.sys.Env } fails { ConfigError } {
+    let place = "[storage]"
+    known(t, place, ["endpoint", "region", "bucket", "access_key", "secret_key", "session_token"])?
+    let aws_region = text(t, place, "region", "auto")?
+    let endpoint = text(t, place, "endpoint", "")?
+    if endpoint.is_empty() {
+        if aws_region == "auto" { fail bad("$place needs \"endpoint\", or \"region\" for Amazon S3") }
+        endpoint = "https://s3.$aws_region.amazonaws.com"
+    }
+    if !endpoint.contains("://") { endpoint = "https://$endpoint" }
+    while endpoint.ends_with("/") { endpoint = endpoint[0..endpoint.len() - 1].clone() }
+    let s = Storage {
+        endpoint,
+        aws_region,
+        bucket: needed(t, place, "bucket")?,
+        access_key: needed(t, place, "access_key")?,
+        secret_key: needed(t, place, "secret_key")?,
+        session_token: text(t, place, "session_token", "")?,
+    }
+    one_line(place, [s.endpoint.clone(), s.aws_region.clone(), s.bucket.clone(), s.access_key.clone(), s.secret_key.clone(), s.session_token.clone()])?
+    s
+}
+
+priv fn read_notify(t: toml.Value) -> Notify needs { std.sys.Env } fails { ConfigError } {
+    let place = "[notify]"
+    known(t, place, ["when", "slack", "discord", "ping", "email"])?
+    let when = text(t, place, "when", "always")?
+    if when != "always" && when != "problems" { fail bad("$place: \"when\" is either \"always\" or \"problems\"") }
+    let n = Notify {
+        only_problems: when == "problems",
+        slack: text(t, place, "slack", "")?,
+        discord: text(t, place, "discord", "")?,
+        ping: text(t, place, "ping", "")?,
+    }
+    if t.get("email") is .Some(e) {
+        let at = "[notify.email]"
+        known(e, at, ["to", "from", "server", "user", "password"])?
+        let mail = Email {
+            to: needed(e, at, "to")?,
+            from: needed(e, at, "from")?,
+            server: needed(e, at, "server")?,
+            user: text(e, at, "user", "")?,
+            password: text(e, at, "password", "")?,
+        }
+        if !mail.server.starts_with("smtp://") && !mail.server.starts_with("smtps://") {
+            fail bad("$at: \"server\" looks like smtps://smtp.example.com:465")
+        }
+        one_line(at, [mail.to.clone(), mail.from.clone(), mail.server.clone(), mail.user.clone(), mail.password.clone()])?
+        n.email = .Some(move mail)
+    }
+    one_line(place, [n.slack.clone(), n.discord.clone(), n.ping.clone()])?
+    n
+}
+
+priv fn read_backup(t: toml.Value, i: u64) -> Backup needs { std.sys.Env } fails { ConfigError } {
+    let place = "[[backup]] number ${i + 1}"
+    known(t, place, ["name", "prefix", "image", "database", "max_age_hours", "max_shrink", "min_tables", "min_rows", "checks", "memory", "timeout_minutes"])?
+    let prefix = needed(t, place, "prefix")?
+    while prefix.starts_with("/") { prefix = prefix[1..prefix.len()].clone() }
+    let b = Backup {
+        name: needed(t, place, "name")?,
+        prefix,
+        image: text(t, place, "image", "")?,
+        database: text(t, place, "database", "")?,
+        max_age_hours: whole(t, place, "max_age_hours", 26)?,
+        max_shrink: whole(t, place, "max_shrink", 50)?,
+        min_tables: whole(t, place, "min_tables", 1)?,
+        min_rows: whole(t, place, "min_rows", 1)?,
+        memory: text(t, place, "memory", "")?,
+        timeout_minutes: whole(t, place, "timeout_minutes", 60)?,
+    }
+    if b.max_shrink > 100 { fail bad("$place: \"max_shrink\" is a percentage, from 0 to 100") }
+    if b.timeout_minutes == 0 || b.timeout_minutes > 10080 { fail bad("$place: \"timeout_minutes\" goes from 1 to 10080") }
+    if b.image.starts_with("-") || b.memory.starts_with("-") { fail bad("$place: \"image\" and \"memory\" cannot start with a dash") }
+    if t.get("checks") is .Some(list) {
+        match list {
+            .Array(items) => {
+                for item in items {
+                    match item {
+                        .Str(s) => b.checks.push(s.clone()),
+                        _ => fail bad("$place: every item of \"checks\" is a query in quotes"),
+                    }
+                }
+            }
+            _ => fail bad("$place: \"checks\" is a list of queries"),
+        }
+    }
+    one_line(place, [b.name.clone(), b.prefix.clone(), b.image.clone(), b.database.clone()])?
+    b
+}
+
+/// Reads the whole configuration. With `need_backups` off it accepts a file that only has `[storage]`.
+pub fn parse_config(source: str, need_backups: bool) -> Config needs { std.sys.Env } fails { ConfigError } {
+    let doc = toml.parse(source) catch { toml.Error { line, msg, .. } => fail bad("line $line: $msg") }
+    known(doc, "the configuration", ["schedule", "timezone", "storage", "notify", "backup"])?
+    let .Some(st) = doc.get("storage") else { fail bad("the configuration needs a [storage] section") }
+    let cfg = Config {
+        schedule: text(doc, "the configuration", "schedule", "0 4 * * *")?,
+        timezone: text(doc, "the configuration", "timezone", "UTC")?,
+        storage: read_storage(st)?,
+        notify: if doc.get("notify") is .Some(n) { read_notify(n)? } else { Notify {} },
+        backups: [],
+    }
+    if doc.get("backup") is .Some(list) {
+        match list {
+            .Array(items) => { for i in 0..items.len() { cfg.backups.push(read_backup(items[i], i)?) } }
+            _ => fail bad("write each database under [[backup]], with two brackets"),
+        }
+    }
+    if need_backups && cfg.backups.is_empty() { fail bad("add at least one [[backup]]; \"restorecheck discover\" writes them for you") }
+    for i in 0..cfg.backups.len() {
+        for j in 0..i { if cfg.backups[i].name == cfg.backups[j].name { fail bad("two backups are called \"${cfg.backups[i].name}\"") } }
+    }
+    cfg
+}

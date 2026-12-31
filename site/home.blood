@@ -1,0 +1,193 @@
+/// The front page and the frame around every page.
+namespace rc_site
+
+/// Text where `*word*` is stamped in red ink and `` `word` `` is code.
+pub fn rich(mut v: web.View<web.NoMsg>, s: str) {
+    let parts = s.split("*")
+    for i in 0..parts.len() {
+        if i % 2 == 1 {
+            let part = parts[i].clone()
+            v.strong { v => v.class("ink i${i % 3}"); v.text(part) }
+            continue
+        }
+        let bits = parts[i].split("`")
+        for j in 0..bits.len() {
+            let bit = bits[j].clone()
+            if bit.is_empty() { continue }
+            if j % 2 == 1 { v.code { v => v.text(bit) } } else { v.text(bit) }
+        }
+    }
+}
+
+/// The displacement filters that wear the edge of the ink.
+priv const INK: str = "<svg class=\"defs\" aria-hidden=\"true\"><filter id=\"ink0\" x=\"-3%\" y=\"-5%\" width=\"106%\" height=\"110%\"><feTurbulence type=\"fractalNoise\" baseFrequency=\".022 .03\" numOctaves=\"2\" seed=\"3\"/><feDisplacementMap in=\"SourceGraphic\" scale=\"5\" xChannelSelector=\"R\" yChannelSelector=\"G\"/></filter><filter id=\"ink1\" x=\"-10%\" y=\"-25%\" width=\"120%\" height=\"150%\"><feTurbulence type=\"fractalNoise\" baseFrequency=\".05 .08\" numOctaves=\"2\" seed=\"7\"/><feDisplacementMap in=\"SourceGraphic\" scale=\"4\" xChannelSelector=\"R\" yChannelSelector=\"G\"/></filter><filter id=\"ink2\" x=\"-10%\" y=\"-25%\" width=\"120%\" height=\"150%\"><feTurbulence type=\"fractalNoise\" baseFrequency=\".05 .08\" numOctaves=\"2\" seed=\"19\"/><feDisplacementMap in=\"SourceGraphic\" scale=\"4\" xChannelSelector=\"R\" yChannelSelector=\"G\"/></filter></svg>"
+
+pub fn top(mut v: web.View<web.NoMsg>, p: Place, here: str) {
+    v.raw_html(web.SafeHtml.raw_trusted(INK.clone()))
+    v.header { v =>
+        v.class("top")
+        if here != "home" { v.a(p.home()) { v => v.class("mark"); v.text("RESTORECHECK") } }
+        v.nav { v =>
+            v.aria_label(p.t("Pages", "Páginas"))
+            for g in guides() {
+                v.a(if p.es { g.es } else { g.en }) { v =>
+                    if g.file == here { v.aria("current", "page") }
+                    v.text(g.label)
+                }
+            }
+            v.a(REPO) { v => v.text("github") }
+            v.span { v =>
+                v.class("lang")
+                v.a(p.en_path) { v => v.attr("hreflang", "en"); if !p.es { v.aria("current", "true") }; v.text("en") }
+                v.a(p.es_path) { v => v.attr("hreflang", "es"); if p.es { v.aria("current", "true") }; v.text("es") }
+            }
+        }
+    }
+}
+
+pub fn bottom(mut v: web.View<web.NoMsg>, p: Place) {
+    v.footer { v =>
+        v.p { v =>
+            v.text(p.t("made by ", "hecho por "))
+            v.a(p.t("$AUTHOR/en/", "$AUTHOR/")) { v => v.text("nicodelatam") }
+            v.text(p.t(", written in ", ", escrito en "))
+            v.a("https://blood-lang.org") { v => v.text("blood") }
+        }
+        v.p { v =>
+            v.a("$REPO/blob/main/LICENSE") { v => v.text(p.t("mit license", "licencia mit")) }
+            v.a("$REPO/issues") { v => v.text(p.t("report a problem", "reporta un problema")) }
+        }
+    }
+}
+
+/// Tabs without scripts: radio buttons that CSS pairs with their panels.
+priv fn tab(mut v: web.View<web.NoMsg>, group: str, i: u64, label: str) {
+    v.input { v =>
+        v.type_attr("radio")
+        v.name_attr(group)
+        v.id("$group$i")
+        if i == 0 { v.bool_attr("checked", true) }
+    }
+    v.label { v => v.attr("for", "$group$i"); v.text(label) }
+}
+
+priv fn command(mut v: web.View<web.NoMsg>, p: Place, code: str) {
+    v.div { v =>
+        v.class("plate cmd")
+        v.pre { v => v.code { v => v.text(code) } }
+        v.button { v => v.type_attr("button"); v.class("copy"); v.data("done", p.t("copied", "copiado")); v.text(p.t("copy", "copiar")) }
+    }
+}
+
+/// One line of a report: `+` passed, `-` failed.
+priv fn line(mut v: web.View<web.NoMsg>, s: str) {
+    let ok = s.starts_with("+")
+    let cut = s.find("|") catch { NotFound { .. } => return }
+    v.span { v => v.class(if ok { "ok" } else { "no" }); v.text(if ok { "ok" } else { "no" }) }
+    v.span { v => v.class("step"); v.text(s[1..cut].clone()) }
+    v.span { v => v.class("said"); v.text(s[cut + 1..s.len()].clone()) }
+}
+
+priv fn verdict(mut v: web.View<web.NoMsg>, file: str, lines: Vec<str>, stamp: str, took: str) {
+    v.div { v =>
+        v.class("plate report")
+        v.p { v => v.strong { v => v.text("shop") }; v.span { v => v.class("dim"); v.text("  PostgreSQL  $file") } }
+        for l in lines { v.p { v => v.class("row"); line(mut v, l) } }
+        v.p { v => v.strong { v => v.class(if stamp == "GOOD" { "ink white" } else if stamp == "BAD" { "ink i1" } else { "ink hollow" }); v.text(stamp) }; v.span { v => v.class("dim"); v.text(" $took") } }
+    }
+}
+
+priv fn block(mut v: web.View<web.NoMsg>, title: str, about: str, body: (mut web.View<web.NoMsg>) -> ()) {
+    v.section { v =>
+        v.div { v => v.class("about"); v.h2 { v => v.text(title) }; v.p { v => rich(mut v, about) } }
+        v.div { v => v.class("proof"); body(mut v) }
+    }
+}
+
+priv fn code(mut v: web.View<web.NoMsg>, s: str) { v.pre { v => v.class("plate"); v.code { v => v.text(s) } } }
+
+pub fn home(f: Files, es: bool) -> web.Document {
+    let p = Place { es, en_path: "/", es_path: "/es/" }
+    let title = p.t("restorecheck: test your database backups every night", "restorecheck: prueba tus backups cada noche")
+    let about = p.t(
+        "Open source tool that restores your latest PostgreSQL, MySQL or MongoDB backup from S3 or R2 in a throwaway container and tells you if it works.",
+        "Herramienta open source que restaura tu último backup de PostgreSQL, MySQL o MongoDB desde S3 o R2 en un contenedor temporal y te dice si sirve.")
+    let v = web.View.new<web.NoMsg>()
+    top(mut v, p, "home")
+    v.main_el { v =>
+        v.class("home")
+        v.div { v =>
+            v.class("hero")
+            v.img("/disk.png", "") { v => v.class("disk"); v.width_attr("780"); v.height_attr("660"); v.attr("fetchpriority", "high") }
+            v.p { v => v.class("mark"); v.aria_hidden(); v.text("RESTORECHECK") }
+            v.h1 { v => rich(mut v, p.t(
+                "every night it *restores* your latest database backup and tells you if it *works*.",
+                "cada noche *restaura* el último backup de tu base de datos y te dice si *sirve*.")) }
+            v.p { v => v.class("dim"); v.text(p.t("postgresql, mysql, mariadb and mongodb, from s3 or cloudflare r2.", "postgresql, mysql, mariadb y mongodb, desde s3 o cloudflare r2.")) }
+            v.div { v =>
+                v.class("tabs")
+                tab(mut v, "run", 0, p.t("one file", "un archivo"))
+                tab(mut v, "run", 1, p.t("every night", "cada noche"))
+                v.div { v => v.class("panel"); command(mut v, p, "docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v \"$$PWD:/backups:ro\" ghcr.io/nikoxx99/restorecheck \\\n  file /backups/shop.dump") }
+                v.div { v => v.class("panel"); command(mut v, p, "docker run -d --restart unless-stopped \\\n  -v /var/run/docker.sock:/var/run/docker.sock \\\n  -v \"$$PWD/restorecheck.toml:/restorecheck.toml:ro\" \\\n  ghcr.io/nikoxx99/restorecheck") }
+            }
+            v.p { v =>
+                v.class("go")
+                v.a(p.t("/docs/", "/es/docs/")) { v => v.class("button"); v.text(p.t("set it up", "configúralo")) }
+                v.a(REPO) { v => v.text("github ↗") }
+            }
+        }
+        block(mut v, p.t("three answers", "tres respuestas"), p.t("a network failure is not a broken backup, so it never reads like one.", "una falla de red no es un backup dañado, y nunca se lee como si lo fuera.")) { v =>
+            v.div { v =>
+                v.class("tabs")
+                tab(mut v, "is", 0, "good")
+                tab(mut v, "is", 1, "bad")
+                tab(mut v, "is", 2, "unchecked")
+                v.div { v => v.class("panel"); verdict(mut v, "pg-dump-shop-1767153600.dmp", ["+found|3 h old, newest of 14", "+read|25.2 MB", "+restored|into postgres:16 in 2 s", "+contents|42 tables, 1,204,331 rows", "+check|select count(*) > 0 from orders"], "GOOD", "in 5 s") }
+                v.div { v => v.class("panel"); verdict(mut v, "pg-dump-shop-1767153600.dmp", ["+found|3 h old, newest of 14", "-size|it shrank from 25.2 MB to 8.4 MB since the previous backup", "+read|8.4 MB", "-failed|the restore failed: could not read from input file: end of file"], "BAD", "in 4 s") }
+                v.div { v => v.class("panel"); verdict(mut v, "pg-dump-shop-1767153600.dmp", ["+found|3 h old, newest of 14", "+read|25.2 MB", "-stopped|could not check it: this database uses the extension timescaledb; set \"image\" to one that includes it"], "UNCHECKED", "in 3 s") }
+            }
+        }
+        block(mut v, p.t("what it catches", "lo que detecta"), p.t("files that look fine in the bucket until the day you need them.", "archivos que se ven bien en el bucket hasta el día en que los necesitas.")) { v =>
+            v.dl { v =>
+                for row in [
+                    (p.t("the connection dropped halfway", "la conexión se cayó a la mitad"), "the dump is cut short: its last line is missing"),
+                    (p.t("damaged bytes", "bytes dañados"), "could not uncompress data: incorrect data check"),
+                    (p.t("an error message saved as a backup", "un mensaje de error guardado como backup"), "this does not look like a PostgreSQL, MySQL, MariaDB or MongoDB backup"),
+                    (p.t("a job that stopped running", "una tarea que dejó de correr"), "the newest backup is 3 days old and the limit is 26 h"),
+                    (p.t("a perfect copy of an empty database", "la copia perfecta de una base vacía"), "it holds 0 tables and 1 were expected"),
+                ] {
+                    v.div { v => v.dt { v => v.text(row.0) }; v.dd { v => v.text(row.1) } }
+                }
+            }
+        }
+        block(mut v, p.t("your own questions", "tus propias preguntas"), p.t("ask what only good data can answer. an empty, zero or false result is a bad backup.", "pregunta lo que solo responden datos buenos. un resultado vacío, cero o falso es un backup malo.")) { v =>
+            code(mut v, "[[backup]]\nname = \"shop\"\nprefix = \"postgres/shop-\"\nchecks = [\n  \"select count(*) > 1000 from customers\",\n  \"select max(created_at) > now() - interval '2 days' from orders\",\n]")
+        }
+        block(mut v, p.t("nothing gets out", "nada sale de ahí"), p.t("your data is restored in a container with *no network*. at the end the container and the file are deleted.", "tus datos se restauran en un contenedor *sin red*. al final se borran el contenedor y el archivo.")) { v =>
+            v.ul { v =>
+                for item in [
+                    p.t("a key that can only read the bucket is enough", "basta una llave que solo lea el bucket"),
+                    p.t("if restorecheck dies halfway, the container shuts itself down", "si restorecheck muere a la mitad, el contenedor se apaga solo"),
+                    p.t("it needs the docker socket, so run it on a server you trust", "necesita el socket de docker: córrelo en un servidor de confianza"),
+                ] { v.li { v => v.text(item) } }
+            }
+        }
+        block(mut v, "coolify", p.t("it finds the backups coolify sends to your bucket and writes their configuration.", "encuentra los backups que coolify envía a tu bucket y escribe su configuración.")) { v =>
+            code(mut v, "$$ restorecheck discover\n\n# newest: pg-dump-shop-1767153600.dmp, 25.2 MB\n[[backup]]\nname = \"shop\"\nprefix = \"data/coolify/backups/databases/team-0/shop-x4k/pg-dump-shop-\"")
+            v.p { v => v.a(p.t("/guides/coolify/", "/es/guias/coolify/")) { v => v.text(p.t("set it up in coolify →", "configúralo en coolify →")) } }
+        }
+        block(mut v, p.t("it tells you", "te avisa"), p.t("on slack, discord or email. a ping covers the night restorecheck itself is down.", "por slack, discord o correo. un ping cubre la noche en que se caiga el propio restorecheck.")) { v =>
+            v.div { v =>
+                v.class("plate chat")
+                v.p { v => v.strong { v => v.text("1 of 3 backups does not work") } }
+                v.p { v => v.text("🚨 "); v.strong { v => v.text("shop") }; v.text(": the dump is cut short: its last line is missing (shop-20261231.sql.gz)") }
+                v.p { v => v.text("✅ "); v.strong { v => v.text("blog") }; v.text(": 12 tables and 48,210 rows, restored in 4 s") }
+                v.p { v => v.text("✅ "); v.strong { v => v.text("events") }; v.text(": 6 collections and 310,554 rows, restored in 9 s") }
+            }
+        }
+    }
+    bottom(mut v, p)
+    let ld = "{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\",\"name\":\"restorecheck\",\"url\":\"$SITE${p.path()}\",\"image\":\"$SITE/card.png\",\"applicationCategory\":\"DeveloperApplication\",\"operatingSystem\":\"Linux, Docker\",\"inLanguage\":\"${p.t("en", "es")}\",\"description\":${json(about)},\"license\":\"https://opensource.org/license/mit\",\"sameAs\":\"$REPO\",\"offers\":{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\"},\"author\":{\"@type\":\"Person\",\"name\":\"Nicolás Echeverry\",\"url\":\"$AUTHOR\"}}"
+    document(p, head(p, f, title, about, ld), v)
+}

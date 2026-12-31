@@ -1,0 +1,10 @@
+/// Cloudflare Worker: security headers for the static pages.
+Package {
+    name: "restorecheck_edge"
+    src: "."
+    entry: "rc_edge.root"
+    deps: [Dep { name: "web", caps: [] }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_http_*"] }
+}

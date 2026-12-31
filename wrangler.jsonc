@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "restorecheck",
+  "main": "edge/entry.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "restorecheck.nicodelatam.com", "custom_domain": true }],
+  "vars": { "CANONICAL_HOST": "restorecheck.nicodelatam.com" },
+  "assets": {
+    "directory": "dist",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+    // Pages go through the worker, which adds the security headers. Images, fonts and styles do not.
+    "run_worker_first": ["/*", "!/assets/*", "!/fonts/*", "!/*.png", "!/*.svg"]
+  },
+  "observability": { "enabled": true }
+}

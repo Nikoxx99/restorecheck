@@ -1,0 +1,146 @@
+/// Every page of restorecheck.nicodelatam.com, in English and Spanish.
+namespace rc_site
+
+pub const SITE: str = "https://restorecheck.nicodelatam.com"
+pub const REPO: str = "https://github.com/Nikoxx99/restorecheck"
+pub const AUTHOR: str = "https://nicodelatam.com"
+
+/// A guide written in Markdown: `title`, `description` and `heading` lines, then the text.
+pub struct Guide { pub file: str, pub en: str, pub es: str, pub label: str }
+
+pub fn guides() -> Vec<Guide> {
+    [
+        Guide { file: "docs", en: "/docs/", es: "/es/docs/", label: "docs" },
+        Guide { file: "coolify", en: "/guides/coolify/", es: "/es/guias/coolify/", label: "coolify" },
+        Guide { file: "postgres", en: "/guides/postgres/", es: "/es/guias/postgres/", label: "postgresql" },
+        Guide { file: "mysql", en: "/guides/mysql/", es: "/es/guias/mysql/", label: "mysql" },
+        Guide { file: "mongodb", en: "/guides/mongodb/", es: "/es/guias/mongodb/", label: "mongodb" },
+    ]
+}
+
+/// The addresses of one page in both languages.
+pub struct Place { pub es: bool, pub en_path: str, pub es_path: str }
+
+pub fn Place.path(p: Place) -> str { if p.es { p.es_path.clone() } else { p.en_path.clone() } }
+pub fn Place.t(p: Place, en: str, es: str) -> str { if p.es { es.clone() } else { en.clone() } }
+pub fn Place.home(p: Place) -> str { p.t("/", "/es/") }
+
+pub struct Files { pub css: str, pub js: str }
+
+pub fn json(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+pub fn head(p: Place, f: Files, title: str, description: str, ld: str) -> web.Head {
+    let h = web.Head.new(title)
+    h.description = description.clone()
+    h.canonical = "$SITE${p.path()}"
+    h.theme_color = "#0a0a0a"
+    h.color_scheme = "dark"
+    h.links.push(web.LinkTag { rel: "alternate", href: "$SITE${p.en_path}", hreflang: "en" })
+    h.links.push(web.LinkTag { rel: "alternate", href: "$SITE${p.es_path}", hreflang: "es" })
+    h.links.push(web.LinkTag { rel: "alternate", href: "$SITE${p.en_path}", hreflang: "x-default" })
+    h.favicon_svg("/favicon.svg")
+    h.apple_touch_icon("/icon-180.png")
+    h.preload_font("/fonts/openmono-kinky-400.woff2")
+    h.preload_font("/fonts/openmono-brand-700.woff2")
+    h.preload_font("/fonts/anton.woff2")
+    h.meta("author", "Nicolás Echeverry")
+    h.meta("twitter:card", "summary_large_image")
+    h.og = web.OgMeta {
+        kind: "website", site_name: "restorecheck", title: title.clone(), description: description.clone(),
+        locale: p.t("en_US", "es_CO"), url: "$SITE${p.path()}",
+        image: "$SITE${p.t("/card.png", "/card-es.png")}", image_width: "1200", image_height: "630",
+        image_alt: p.t("A stack of disks with one layer shattered in red, next to the word RESTORECHECK", "Una pila de discos con una capa rota en rojo junto a la palabra RESTORECHECK"),
+    }
+    h.strict_csp = true
+    h.stylesheet(f.css)
+    h.module_script(f.js)
+    h.add_json_ld(ld)
+    h
+}
+
+pub fn document(p: Place, move h: web.Head, v: web.View<web.NoMsg>) -> web.Document {
+    let d = web.Document.from_view(move h, v)
+    d.lang = p.t("en", "es")
+    d
+}
+
+priv fn read_guide(source: str) -> (str, str, str, str) {
+    let parts: Vec<str> = ["", "", ""]
+    let lines = source.lines()
+    for i in 0..3u64 {
+        for key in ["title: ", "description: ", "heading: "] { if lines[i].starts_with(key) { parts[i] = lines[i][key.len()..lines[i].len()].clone() } }
+    }
+    let body = std.text.join([l.clone() for l in lines.slice(3, lines.len())], "\n")
+    (parts[0].clone(), parts[1].clone(), parts[2].clone(), body)
+}
+
+priv fn guide_page(f: Files, g: Guide, es: bool) -> web.Document needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let p = Place { es, en_path: g.en.clone(), es_path: g.es.clone() }
+    let folder = p.t("en", "es")
+    let got = read_guide(std.sys.Fs.read_text("site/content/$folder/${g.file}.md")?)
+    let v = web.View.new<web.NoMsg>()
+    top(mut v, p, g.file)
+    v.main_el { v =>
+        v.class("read")
+        v.h1 { v => v.text(got.2) }
+        v.article { v => v.raw_html(web.SafeHtml.raw_trusted(md.to_html(got.3))) }
+    }
+    bottom(mut v, p)
+    let ld = "{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"TechArticle\",\"headline\":${json(got.0)},\"description\":${json(got.1)},\"inLanguage\":\"$folder\",\"url\":\"$SITE${p.path()}\",\"image\":\"$SITE/card.png\",\"author\":{\"@type\":\"Person\",\"name\":\"Nicolás Echeverry\",\"url\":\"$AUTHOR\"}},{\"@type\":\"BreadcrumbList\",\"itemListElement\":[{\"@type\":\"ListItem\",\"position\":1,\"name\":\"restorecheck\",\"item\":\"$SITE${p.home()}\"},{\"@type\":\"ListItem\",\"position\":2,\"name\":${json(got.2)},\"item\":\"$SITE${p.path()}\"}]}]}"
+    document(p, head(p, f, got.0, got.1, ld), v)
+}
+
+priv fn not_found(f: Files) -> web.Document {
+    let p = Place { es: false, en_path: "/", es_path: "/es/" }
+    let v = web.View.new<web.NoMsg>()
+    top(mut v, p, "")
+    v.main_el { v =>
+        v.class("read lost")
+        v.p { v => v.class("mark"); v.text("404") }
+        v.h1 { v => v.text("nothing to restore here") }
+        v.p { v => v.a("/") { v => v.text("go to the start") } }
+    }
+    let h = web.Head.new("Page not found · restorecheck")
+    h.robots = "noindex"
+    h.strict_csp = true
+    h.stylesheet(f.css)
+    let d = document(p, move h, v)
+    d.in_sitemap = false
+    d
+}
+
+priv const HEADERS: str = "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n"
+
+/// What an assistant needs to use the tool, followed by the English documentation.
+priv fn llms(docs: str, coolify: str) -> str {
+    "# restorecheck\n\n> Open source (MIT) command-line tool that restores the newest PostgreSQL, MySQL, MariaDB or MongoDB backup from S3, Cloudflare R2 or a local file into a throwaway Docker container, reads every table, runs your checks and reports good, bad or unchecked to Slack, Discord or email. Written in Blood.\n\n- Website: $SITE\n- Source: $REPO\n- Image: ghcr.io/nikoxx99/restorecheck\n\n$docs\n\n$coolify\n"
+}
+
+priv fn generate(out: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let s = web_build.Site.new(out)
+    s.origin = SITE
+    s.public_dir = "site/public"
+    s.emit_cf_headers = false
+    s.emit_manifest = false
+    s.add_raw("_headers", HEADERS)
+    let f = Files { css: s.add_asset("site.css", "site/site.css")?, js: s.add_asset("site.js", "site/site.js")? }
+    for es in [false, true] {
+        s.add_page(if es { "/es/" } else { "/" }, home(f, es))
+        for g in guides() { s.add_page(if es { g.es } else { g.en }, guide_page(f, g, es)?) }
+    }
+    s.add_page("/404.html", not_found(f))
+    let docs = read_guide(std.sys.Fs.read_text("site/content/en/docs.md")?)
+    let coolify = read_guide(std.sys.Fs.read_text("site/content/en/coolify.md")?)
+    s.add_raw("llms.txt", llms("# ${docs.2}${docs.3}", "# ${coolify.2}${coolify.3}"))
+    std.sys.Stdio.write_out(s.build()?.format_table())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try { generate(if args.is_empty() { "dist" } else { args[0].clone() })?; 0 } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not write the site: $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a guide is not UTF-8"); 1 }
+        }
+    }
+}

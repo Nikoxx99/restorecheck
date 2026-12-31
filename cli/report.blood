@@ -1,0 +1,90 @@
+/// The same result for a terminal, a program and a chat.
+namespace restorecheck
+
+@derive(Copy)
+pub struct Paint { pub on: bool }
+
+priv fn Paint.wrap(p: Paint, code: str, s: str) -> str { if p.on { "\x1b[${code}m$s\x1b[0m" } else { s.clone() } }
+
+priv fn pad(s: str, n: u64) -> str {
+    let out = s.clone()
+    while out.len() < n { out.push(" ") }
+    out
+}
+
+pub fn Verdict.word(v: Verdict) -> str { match v { .Good => "good", .Bad => "bad", .Unchecked => "unchecked" } }
+
+/// Red ink for what needs a person; everything else stays quiet.
+pub fn render(r: Report, p: Paint) -> str {
+    let out = p.wrap("1", r.name)
+    let file = if r.engine.is_empty() { r.key.clone() } else { "${r.engine}  ${base_name(r.key)}" }
+    if !file.is_empty() { out.push("  ${p.wrap("2", file)}") }
+    out.push("\n")
+    for s in r.steps {
+        let mark = if s.ok { p.wrap("2", "ok ") } else { p.wrap("1;31", "no ") }
+        out.push("  $mark ${pad(s.name, 9)} ${s.detail}\n")
+    }
+    let stamp = match r.verdict { .Good => p.wrap("1;7", " GOOD "), .Bad => p.wrap("1;30;41", " BAD "), .Unchecked => p.wrap("1;30;43", " UNCHECKED ") }
+    out.push("  $stamp ${p.wrap("2", "in ${span_text(r.total_s)}")}\n")
+    out
+}
+
+priv fn json_str(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in move items { out.push(move x) }
+    .List { items: move out }
+}
+
+pub fn report_json(r: Report) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", json_str(r.name))
+    o.push("verdict", json_str(r.verdict.word()))
+    o.push("summary", json_str(r.summary()))
+    o.push("engine", json_str(r.engine))
+    o.push("image", json_str(r.image))
+    o.push("backup", json_str(r.key))
+    o.push("bytes", std.json.Value.from_u64(r.size))
+    o.push("age_seconds", match r.age_s { .Some(a) => std.json.Value.from_u64(a), .None => .Null })
+    o.push("restore_seconds", std.json.Value.from_u64(r.restore_s))
+    o.push("tables", std.json.Value.from_u64(r.tables.len()))
+    o.push("rows", std.json.Value.from_u64(r.rows()))
+    let steps: Vec<std.json.Value> = []
+    for s in r.steps {
+        let x = std.json.object()
+        x.push("ok", std.json.Value.Bool { value: s.ok })
+        x.push("step", json_str(s.name))
+        x.push("detail", json_str(s.detail))
+        steps.push(x.finish())
+    }
+    o.push("steps", json_list(move steps))
+    o.finish()
+}
+
+/// One line that answers the question before opening the message.
+pub fn headline(reports: Vec<Report>) -> str {
+    let good: u64 = 0
+    let bad: u64 = 0
+    for r in reports { if r.verdict == .Good { good += 1 } else if r.verdict == .Bad { bad += 1 } }
+    let n = reports.len()
+    if good == n { return if n == 1 { "Your backup works" } else { "All ${count_text(n)} backups work" } }
+    if bad > 0 { return if n == 1 { "Your backup does not work" } else { "${count_text(bad)} of ${count_text(n)} backups ${if bad == 1 { "does" } else { "do" }} not work" } }
+    if n == 1 { "Your backup could not be checked" } else { "${count_text(n - good)} of ${count_text(n)} backups could not be checked" }
+}
+
+priv fn icon(v: Verdict) -> str { match v { .Good => "✅", .Bad => "🚨", .Unchecked => "⚠️" } }
+
+/// The message body. Problems come first; `bold` wraps a name the way the channel does.
+pub fn message(reports: Vec<Report>, bold: str, escape: str -> str) -> str {
+    let out = "$bold${headline(reports)}$bold\n"
+    for want in [Verdict.Bad, Verdict.Unchecked, Verdict.Good] {
+        for r in reports {
+            if r.verdict != want { continue }
+            out.push("${icon(r.verdict)} $bold${escape(r.name)}$bold: ${escape(clip(r.summary(), 600))}")
+            if r.verdict != .Good && !r.key.is_empty() { out.push(" (${escape(base_name(r.key))})") }
+            out.push("\n")
+        }
+    }
+    out.trim().clone()
+}

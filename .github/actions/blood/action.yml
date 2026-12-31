@@ -1,0 +1,23 @@
+name: blood
+description: Install Blood and what it links with
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v6
+      id: blood
+      with:
+        path: ~/.blood
+        key: blood-${{ env.BLOOD }}-${{ runner.os }}-${{ runner.arch }}
+    - if: steps.blood.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        base="https://github.com/anomalyco/blood/releases/download/v$BLOOD"
+        pkg="blood-$BLOOD-linux-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }}.tar.gz"
+        dir=~/.blood/toolchains/v$BLOOD
+        mkdir -p "$dir" "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+        curl -fsSLO --retry 3 "$base/$pkg"
+        curl -fsSLO --retry 3 "$base/SHA256SUMS.txt"
+        grep " \*\?$pkg\$" SHA256SUMS.txt | sha256sum -c -
+        tar xzf "$pkg" -C "$dir"
+    - shell: bash
+      run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang lld musl-dev zstd

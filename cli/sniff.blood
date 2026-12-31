@@ -1,0 +1,171 @@
+/// Works out what a backup file holds from its first bytes, never from its name.
+namespace restorecheck
+
+@derive(Copy, Eq, Show)
+pub enum Packing { Plain, Gzip, Zstd }
+
+@derive(Copy, Eq, Show)
+pub enum Format { PgCustom, PgTar, PgSql, MySql, MariaDb, MongoArchive, MongoFolder }
+
+@derive(Copy, Eq, Show)
+pub enum Engine { Postgres, MySql, MariaDb, Mongo }
+
+/// What the header says. `version` is empty when the dump does not record it.
+pub struct Sniffed {
+    pub format: Format
+    pub version: str
+    /// PostgreSQL extensions the stock image does not ship.
+    pub extension: str
+}
+
+pub fn Format.engine(f: Format) -> Engine {
+    match f {
+        .PgCustom | .PgTar | .PgSql => .Postgres,
+        .MySql => .MySql,
+        .MariaDb => .MariaDb,
+        .MongoArchive | .MongoFolder => .Mongo,
+    }
+}
+
+pub fn Engine.label(e: Engine) -> str {
+    match e { .Postgres => "PostgreSQL", .MySql => "MySQL", .MariaDb => "MariaDB", .Mongo => "MongoDB" }
+}
+
+pub fn packing_of(head: [u8]) -> Packing {
+    if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b { return .Gzip }
+    if head.len() >= 4 && head[0] == 0x28 && head[1] == 0xb5 && head[2] == 0x2f && head[3] == 0xfd { return .Zstd }
+    .Plain
+}
+
+priv fn starts(head: [u8], with: [u8]) -> bool {
+    if head.len() < with.len() { return false }
+    for i in 0..with.len() { if head[i] != with[i] { return false } }
+    true
+}
+
+/// `16.4 (Debian 16.4-1)` gives `16.4`; anything that does not start with a digit gives nothing.
+pub fn version_at(s: str, from: u64) -> str {
+    let a = from
+    while a < s.len() && (s.byte(a) == ' ' || s.byte(a) == '\t') { a += 1 }
+    let b = a
+    while b < s.len() && (is_digit(s.byte(b)) || s.byte(b) == '.') { b += 1 }
+    if b == a || !is_digit(s.byte(a)) { return "" }
+    s[a..b].clone()
+}
+
+priv fn version_after(s: str, mark: str) -> str {
+    let at = s.find(mark) catch { NotFound { .. } => return "" }
+    version_at(s, at + mark.len())
+}
+
+/// Reads one length-prefixed string of a `pg_dump` archive: a sign byte, `width` bytes, then the text.
+priv fn pg_string(head: [u8], at: u64, width: u64) -> Option<(str, u64)> {
+    if at + 1 + width > head.len() { return .None }
+    if head[at] != 0 { return .Some(("", at + 1 + width)) }
+    let n: u64 = 0
+    for i in 0..width { if i < 4 { n = n + (head[at + 1 + i].to_u64() << (8 * i)) } }
+    let from = at + 1 + width
+    if n > 4096 || from + n > head.len() { return .None }
+    .Some((std.text.from_utf8_lossy(head[from..from + n]), from + n))
+}
+
+/// The server version stored in the header of a custom-format dump.
+pub fn pg_custom_version(head: [u8]) -> str {
+    if head.len() < 16 { return "" }
+    let minor = head[6]
+    let width = head[8].to_u64()
+    if width == 0 || width > 8 { return "" }
+    // magic, three version bytes, int size, offset size and format
+    let at: u64 = 11
+    // 1.15 replaced the compression level by a single algorithm byte
+    if minor >= 15 { at += 1 } else { at += 1 + width }
+    at += 7 * (1 + width)
+    let .Some(db) = pg_string(head, at, width) else { return "" }
+    let .Some(server) = pg_string(head, db.1, width) else { return "" }
+    version_at(server.0, 0)
+}
+
+priv fn mongo_version(head: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(head[0..std.num.min(head.len(), 4096)])
+    let at = s.find("server_version") catch { NotFound { .. } => return "" }
+    let i = at + 14
+    while i < s.len() && !is_digit(s.byte(i)) { i += 1 }
+    version_at(s, i)
+}
+
+priv fn extension_in(s: str) -> str {
+    for name in ["postgis", "vector", "timescaledb"] {
+        if s.contains("CREATE EXTENSION IF NOT EXISTS $name ") { return name.clone() }
+    }
+    ""
+}
+
+/// Recognises a decompressed backup. `names` lists the files inside when it is a tar archive.
+pub fn sniff(head: [u8], names: Vec<str>) -> Option<Sniffed> {
+    if starts(head, b"PGDMP") {
+        return .Some(Sniffed { format: .PgCustom, version: pg_custom_version(head), extension: extension_in(std.text.from_utf8_lossy(head)) })
+    }
+    if starts(head, b"\x6d\xe2\x99\x81") { return .Some(Sniffed { format: .MongoArchive, version: mongo_version(head), extension: "" }) }
+    for n in names {
+        if n == "toc.dat" {
+            // the archive header sits in the first member, after its 512-byte tar header
+            let inner = if head.len() > 512 { head[512..head.len()] } else { head[0..0] }
+            return .Some(Sniffed { format: .PgTar, version: pg_custom_version(inner), extension: extension_in(std.text.from_utf8_lossy(head)) })
+        }
+        if n.ends_with(".bson") || n.ends_with(".bson.gz") { return .Some(Sniffed { format: .MongoFolder, version: "", extension: "" }) }
+    }
+    let s = std.text.from_utf8_lossy(head)
+    if s.contains("-- PostgreSQL database") {
+        return .Some(Sniffed { format: .PgSql, version: version_after(s, "-- Dumped from database version "), extension: extension_in(s) })
+    }
+    if s.contains("-- MariaDB dump") || (s.contains("-- MySQL dump") && s.contains("-MariaDB")) {
+        return .Some(Sniffed { format: .MariaDb, version: version_after(s, "-- Server version"), extension: "" })
+    }
+    if s.contains("-- MySQL dump") { return .Some(Sniffed { format: .MySql, version: version_after(s, "-- Server version"), extension: "" }) }
+    // dumps made without comments
+    if s.contains("/*!40101 SET") || s.contains("ENGINE=InnoDB") { return .Some(Sniffed { format: .MySql, version: "", extension: "" }) }
+    if s.contains("SET statement_timeout = 0;") || s.contains("SELECT pg_catalog.set_config(") {
+        return .Some(Sniffed { format: .PgSql, version: "", extension: extension_in(s) })
+    }
+    .None
+}
+
+/// The closing comment a finished SQL dump carries, when its header shows that comments are on.
+pub fn ending_expected(f: Format, head: str) -> str {
+    match f {
+        .PgSql => if head.contains("-- PostgreSQL database cluster dump") { "-- PostgreSQL database cluster dump complete" } else if head.contains("-- PostgreSQL database dump") { "-- PostgreSQL database dump complete" } else { "" },
+        .MySql | .MariaDb => if head.contains("-- MySQL dump") || head.contains("-- MariaDB dump") { "-- Dump completed" } else { "" },
+        _ => "",
+    }
+}
+
+/// `16.4` with 1 part gives `16`; `8.0.39` with 2 gives `8.0`.
+pub fn version_parts(v: str, parts: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..v.len() {
+        if v.byte(i) == '.' {
+            seen += 1
+            if seen == parts { return v[0..i].clone() }
+        }
+    }
+    v.clone()
+}
+
+/// The official image for the server that wrote the dump.
+pub fn image_for(s: Sniffed) -> str {
+    match s.format.engine() {
+        .Postgres => {
+            let major = if s.version.is_empty() { "18" } else if s.version.starts_with("9.") { version_parts(s.version, 2) } else { version_parts(s.version, 1) }
+            if s.extension == "vector" { "pgvector/pgvector:pg$major" }
+            else if s.extension == "postgis" { "postgis/postgis:$major-3.5" }
+            else { "postgres:$major" }
+        }
+        .MySql => {
+            if s.version.is_empty() { "mysql:8.4" }
+            else if s.version.starts_with("9.") { "mysql:9" }
+            else { "mysql:${version_parts(s.version, 2)}" }
+        }
+        .MariaDb => if s.version.is_empty() { "mariadb:lts" } else { "mariadb:${version_parts(s.version, 2)}" },
+        .Mongo => if s.version.is_empty() { "mongo:8.0" } else { "mongo:${version_parts(s.version, 2)}" },
+    }
+}

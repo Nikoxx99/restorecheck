@@ -1,0 +1,173 @@
+/// A stack of storage plates, one of them shattered, ray marched and reduced to dots of three inks.
+namespace rc_art
+
+const W: u64 = 390
+const H: u64 = 330
+const PIECES: u64 = 44
+
+@derive(Copy)
+struct V { x: f64, y: f64, z: f64 }
+
+fn v(x: f64, y: f64, z: f64) -> V { V { x, y, z } }
+fn plus(a: V, b: V, k: f64) -> V { v(a.x + b.x * k, a.y + b.y * k, a.z + b.z * k) }
+fn dot(a: V, b: V) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn unit(a: V) -> V { let k = 1.0 / std.f64.sqrt(dot(a, a)); v(a.x * k, a.y * k, a.z * k) }
+
+fn hash(n: f64) -> f64 { let s = std.f64.sin(n * 127.1 + 11.7) * 43758.5453; s - std.f64.floor(s) }
+
+/// A flat cylinder with rounded edges.
+fn plate(p: V, y: f64, r: f64, h: f64) -> f64 {
+    let a = std.f64.sqrt(p.x * p.x + p.z * p.z) - r + 0.035
+    let b = std.f64.abs(p.y - y) - h + 0.035
+    let ao = std.f64.max(a, 0.0)
+    let bo = std.f64.max(b, 0.0)
+    std.f64.min(std.f64.max(a, b), 0.0) + std.f64.sqrt(ao * ao + bo * bo) - 0.035
+}
+
+/// The bite: a jagged region on the right side of the third plate.
+fn bite(p: V) -> f64 {
+    let a = std.f64.atan2(p.z, p.x)
+    let jag = 0.10 * std.f64.sin(a * 9.0 + 1.0) + 0.06 * std.f64.sin(a * 23.0 + p.y * 14.0) + 0.05 * std.f64.sin(p.y * 31.0 + a * 5.0)
+    let q = v(p.x - 0.74, p.y, p.z + 0.86)
+    (std.f64.sqrt(q.x * q.x + q.z * q.z) - 0.80 + jag) * 0.6
+}
+
+@derive(Copy)
+struct Piece { at: V, size: V, c: f64, s: f64, d: f64, t: f64 }
+
+fn pieces() -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for i in 0..PIECES {
+        let n = i.to_f64()
+        let far = hash(n + 0.3)
+        let angle = (hash(n + 40.0) - 0.75) * 1.1
+        let reach = 0.95 + far * 1.5
+        let turn = hash(n + 80.0) * 6.28
+        let tilt = hash(n + 120.0) * 6.28 * far
+        let big = (0.125 - far * 0.075) * (0.6 + 0.7 * hash(n + 9.0))
+        out.push(Piece {
+            at: v(0.25 + std.f64.cos(angle) * reach, -0.27 + (hash(n + 60.0) - 0.42) * (0.22 + far * 0.95), -0.25 + std.f64.sin(angle) * reach),
+            size: v(big, big * (0.45 + 0.5 * hash(n + 14.0)), big * (0.6 + 0.6 * hash(n + 17.0))),
+            c: std.f64.cos(turn), s: std.f64.sin(turn), d: std.f64.cos(tilt), t: std.f64.sin(tilt),
+        })
+    }
+    out
+}
+
+fn chunk(p: V, k: Piece) -> f64 {
+    let q = v(p.x - k.at.x, p.y - k.at.y, p.z - k.at.z)
+    let x = q.x * k.c - q.z * k.s
+    let z = q.x * k.s + q.z * k.c
+    let y = q.y * k.d - z * k.t
+    let w = q.y * k.t + z * k.d
+    let a = std.f64.abs(x) - k.size.x
+    let b = std.f64.abs(y) - k.size.y
+    let c = std.f64.abs(w) - k.size.z
+    let e = v(std.f64.max(a, 0.0), std.f64.max(b, 0.0), std.f64.max(c, 0.0))
+    // one corner is cut off so pieces do not read as boxes
+    std.f64.max(std.f64.min(std.f64.max(a, std.f64.max(b, c)), 0.0) + std.f64.sqrt(dot(e, e)), (x + y + w) * 0.577 - k.size.y * 0.9)
+}
+
+/// Distance and ink: 0 for the sound plates, 1 for what broke.
+fn scene(p: V, ks: Vec<Piece>) -> (f64, f64) {
+    let d = std.f64.min(plate(p, 0.81, 1.0, 0.22), std.f64.min(plate(p, 0.27, 1.0, 0.22), plate(p, -0.81, 1.0, 0.22)))
+    // a spindle holds the stack together
+    d = std.f64.min(d, plate(p, 0.0, 0.3, 0.8))
+    let ink: f64 = 0.0
+    let whole = plate(p, -0.27, 1.0, 0.22)
+    let hole = bite(p)
+    let broken = std.f64.max(whole, -hole)
+    if broken < d { d = broken; ink = if -hole > whole - 0.012 { 1.0 } else { 0.0 } }
+    let near = plus(p, v(1.0, -0.2, -0.3), -1.0)
+    if dot(near, near) < 7.0 { for k in ks { let c = chunk(p, k); if c < d { d = c; ink = 1.0 } } }
+    (d, ink)
+}
+
+fn normal(p: V, ks: Vec<Piece>) -> V {
+    let e = 0.002
+    let d = scene(p, ks).0
+    unit(v(scene(v(p.x + e, p.y, p.z), ks).0 - d, scene(v(p.x, p.y + e, p.z), ks).0 - d, scene(v(p.x, p.y, p.z + e), ks).0 - d))
+}
+
+fn march(from: V, dir: V, far: f64, ks: Vec<Piece>) -> Option<(f64, f64)> {
+    let t = 0.0
+    for _ in 0..110u64 {
+        let hit = scene(plus(from, dir, t), ks)
+        if hit.0 < 0.0012 { return .Some((t, hit.1)) }
+        t += hit.0 * 0.85
+        if t > far { return .None }
+    }
+    .None
+}
+
+/// Ordered 8x8 threshold.
+fn bayer(x: u64, y: u64) -> f64 {
+    let m: u64 = 0
+    let a = x ^ y
+    let b = y
+    for i in 0..3u64 { m = (m << 2) | (((a >> i) & 1) << 1) | ((b >> i) & 1) }
+    (m.to_f64() + 0.5) / 64.0
+}
+
+/// Lit value and ink of one dot.
+fn shade(x: u64, y: u64, ks: Vec<Piece>) -> (f64, f64) {
+    let sx = (x.to_f64() - 154.0) / 165.0
+    let sy = (159.0 - y.to_f64()) / 165.0
+    let eye = v(-1.3, 2.5, -5.6)
+    let look = unit(v(0.0 - eye.x, -0.02 - eye.y, 0.0 - eye.z))
+    let side = unit(v(0.0 - look.z, 0.0, look.x))
+    let right = v(0.0 - side.x, 0.0, 0.0 - side.z)
+    let up = v(look.y * right.z - look.z * right.y, look.z * right.x - look.x * right.z, look.x * right.y - look.y * right.x)
+    let dir = unit(plus(plus(v(look.x * 3.9, look.y * 3.9, look.z * 3.9), right, sx), up, sy))
+    let .Some(hit) = march(eye, dir, 12.0, ks) else { return (0.0, 0.0) }
+    let p = plus(eye, dir, hit.0)
+    let n = normal(p, ks)
+    let sun = unit(v(-0.95, 0.80, -0.22))
+    let lit = std.f64.max(dot(n, sun), 0.0)
+    if lit > 0.0 && march(plus(p, n, 0.012), sun, 4.0, ks).is_some() { lit = lit * 0.12 }
+    let edge = std.f64.pow(1.0 - std.f64.max(0.0 - dot(n, dir), 0.0), 3.0)
+    let tone = 0.035 + 0.92 * lit + 0.22 * edge
+    if hit.1 < 0.5 {
+        let r = std.f64.sqrt(p.x * p.x + p.z * p.z)
+        // tracks on the top face and a seam around each plate
+        if n.y > 0.8 && r > 0.34 { tone = tone * (0.80 + 0.20 * std.f64.sin(r * 62.0)) }
+        if n.y < 0.5 && r > 0.9 {
+            let band = p.y + 1.08 - 0.54 * std.f64.floor((p.y + 1.08) / 0.54)
+            if std.f64.abs(band - 0.27) < 0.018 { tone = tone * 0.15 }
+        }
+    } else { tone = 0.22 + tone * 1.05 }
+    (tone, hit.1)
+}
+
+fn draw() -> image.Image {
+    let ks = pieces()
+    let px: Vec<u8> = Vec.with_capacity<u8>(W * H * 4)
+    for y in 0..H {
+        for x in 0..W {
+            let s = shade(x, y, ks)
+            let on = s.0 > bayer(x, y)
+            let ink = s.1
+            // dust flying away from the break
+            if !on && s.0 == 0.0 {
+                let row = hash(y.to_f64() * 3.7)
+                let cell = std.f64.floor((x.to_f64() + row * 60.0) / 5.0)
+                let away = (x.to_f64() - 225.0) / 165.0
+                let level = std.f64.abs(y.to_f64() - 196.0 + away * 15.0) / (30.0 + 71.0 * std.f64.max(away, 0.0))
+                if away > 0.0 && level < 1.0 && hash(cell * 1.31 + y.to_f64() * 17.9) > 0.90 + 0.09 * away + 0.05 * level && x % 5 < 4 { on = true; ink = 1.0 }
+            }
+            if !on { px.push(10); px.push(10); px.push(10) }
+            else if ink > 0.5 { px.push(220); px.push(31); px.push(58) }
+            else { px.push(236); px.push(234); px.push(228) }
+            px.push(255)
+        }
+    }
+    image.Image { w: W.to_u32(), h: H.to_u32(), pixels: px }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() { std.sys.Stdio.eprintln("usage: art OUT.png"); return 2 }
+        try { std.sys.Fs.write(args[0], image.png_encode(draw())?)?; 0 } catch { _ => { std.sys.Stdio.eprintln("could not write ${args[0]}"); 1 } }
+    }
+}

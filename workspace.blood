@@ -1,0 +1,4 @@
+Workspace {
+    members: ["cli", "site", "edge", "art", "vendor/blood-web/pkg/web", "vendor/blood-web/pkg/web_build"]
+    default: ["cli"]
+}

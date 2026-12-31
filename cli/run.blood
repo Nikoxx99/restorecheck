@@ -1,0 +1,206 @@
+/// Takes one backup from the bucket to a verdict.
+namespace restorecheck
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// Restored, and every expectation holds.
+    Good
+    /// The backup is missing, old, damaged or not what was expected.
+    Bad
+    /// Something else failed, so the backup is neither good nor bad yet.
+    Unchecked
+}
+
+pub struct Step { pub ok: bool, pub name: str, pub detail: str }
+
+pub struct Report {
+    pub name: str
+    pub verdict: Verdict
+    pub engine: str
+    pub image: str
+    pub key: str
+    pub size: u64
+    pub age_s: Option<u64>
+    pub restore_s: u64
+    pub total_s: u64
+    pub tables: Vec<TableCount>
+    pub steps: Vec<Step>
+}
+
+pub fn Report.new(name: str) -> Report {
+    Report { name: name.clone(), verdict: .Good, engine: "", image: "", key: "", size: 0, age_s: .None, restore_s: 0, total_s: 0, tables: [], steps: [] }
+}
+
+pub fn Report.pass(mut r: Report, name: str, detail: str) { r.steps.push(Step { ok: true, name: name.clone(), detail: detail.clone() }) }
+
+/// Notes a problem and carries on, so one report can hold several.
+pub fn Report.miss(mut r: Report, name: str, detail: str) {
+    r.steps.push(Step { ok: false, name: name.clone(), detail: detail.clone() })
+    r.verdict = .Bad
+}
+
+pub fn Report.rows(r: Report) -> u64 {
+    let n: u64 = 0
+    for t in r.tables { n += t.rows }
+    n
+}
+
+/// The problems, or what was restored when there are none.
+pub fn Report.summary(r: Report) -> str {
+    let wrong = [s.detail.clone() for s in r.steps if !s.ok]
+    if !wrong.is_empty() { return std.text.join(wrong, "; ") }
+    let what = if r.engine == "MongoDB" { plural(r.tables.len(), "collection", "collections") } else { plural(r.tables.len(), "table", "tables") }
+    "$what and ${plural(r.rows(), "row", "rows")}, restored in ${span_text(r.restore_s)}"
+}
+
+/// Age and size against the previous backup: what the listing alone can tell.
+pub fn check_listing(mut r: Report, b: Backup, f: Found, now_s: i64) {
+    let age = if now_s > f.newest.modified { (now_s - f.newest.modified).to_u64() } else { 0 }
+    r.key = f.newest.key.clone()
+    r.size = f.newest.size
+    r.age_s = .Some(age)
+    if b.max_age_hours > 0 && age > b.max_age_hours * 3600 {
+        r.miss("found", "the newest backup is ${span_text(age)} old and the limit is ${b.max_age_hours} h")
+    } else { r.pass("found", "${span_text(age)} old, newest of ${count_text(f.count)}") }
+    if f.previous is .Some(prev) {
+        // 100 turns the comparison off
+        if b.max_shrink < 100 && prev.size > 0 && f.newest.size.to_f64() < prev.size.to_f64() * (100 - b.max_shrink).to_f64() / 100.0 {
+            r.miss("size", "it shrank from ${size_text(prev.size)} to ${size_text(f.newest.size)} since the previous backup")
+        }
+    }
+}
+
+/// Restores the file at `path` and checks the result. The container is gone when this returns.
+pub fn check_file(mut r: Report, b: Backup, path: str) needs { std.sys.Process, std.sys.Clock } fails { Blocked, Broken } {
+    let limit = b.timeout_minutes * 60
+    let raw = read_head(path, .Plain, 16)?
+    if raw.is_empty() { fail Broken { why: "the file is empty" } }
+    let packing = packing_of(raw)
+    let ending = read_through(path, packing, limit)?
+    let head = read_head(path, packing, 4194304)?
+    if head.is_empty() { fail Broken { why: "the file is empty inside" } }
+    // "ustar" sits at byte 257 of every tar archive
+    let is_tar = head.len() > 262 && std.text.from_utf8_lossy(head.view_of()[257..262]) == "ustar"
+    let names = if is_tar { tar_names(path, packing)? } else { [] }
+    let .Some(kind) = sniff(head, names) else { fail Broken { why: "this does not look like a PostgreSQL, MySQL, MariaDB or MongoDB backup" } }
+    let engine = kind.format.engine()
+    r.engine = engine.label()
+    let wanted = ending_expected(kind.format, std.text.from_utf8_lossy(head.view_of()[0..std.num.min(head.len(), 4096)]))
+    if !wanted.is_empty() && !ending.contains(wanted) { fail Broken { why: "the dump is cut short: its last line is missing" } }
+    r.pass("read", if packing == .Plain { size_text(r.size) } else { "${size_text(r.size)}, unpacks to the end" })
+
+    let image = if b.image.is_empty() { image_for(kind) } else { b.image.clone() }
+    r.image = image.clone()
+    pull(image)?
+    let name = "restorecheck-${std.sys.Process.pid()}-${std.sys.Clock.now() / 1000000}"
+    let clock = std.time.Timer.start()
+    defer remove(name)
+    let box = start(name, engine, image, b.memory, limit)?
+    restore(box, path, packing, kind.format, names)?
+    r.restore_s = clock.elapsed_ms() / 1000
+    r.pass("restored", "into $image in ${span_text(r.restore_s)}")
+
+    r.tables = count_rows(box)?
+    let word = if engine == .Mongo { plural(r.tables.len(), "collection", "collections") } else { plural(r.tables.len(), "table", "tables") }
+    if r.tables.len() < b.min_tables { r.miss("contents", "it holds $word and ${count_text(b.min_tables)} were expected") }
+    else if r.rows() < b.min_rows { r.miss("contents", "it holds $word with ${plural(r.rows(), "row", "rows")} and ${count_text(b.min_rows)} were expected") }
+    else { r.pass("contents", "$word, ${plural(r.rows(), "row", "rows")}") }
+
+    if b.checks.is_empty() { return }
+    let database = b.database.clone()
+    if database.is_empty() {
+        let found: Vec<str> = []
+        for t in r.tables { if !found.contains(t.database) { found.push(t.database.clone()) } }
+        if found.len() > 1 { fail Blocked { why: "the backup holds ${std.text.join(found, ", ")}; set \"database\" to say which one the checks read" } }
+        database = if found.is_empty() { "restored" } else { found[0].clone() }
+    }
+    for q in b.checks {
+        let answer = ask(box, database, q) catch {
+            Broken { why } => { r.miss("check", "${clip(q, 120)} failed: $why"); continue }
+            _ => ?
+        }
+        if holds(answer) { r.pass("check", clip(q, 120)) } else { r.miss("check", "${clip(q, 120)} gave ${if answer.is_empty() { "nothing" } else { clip(answer, 60) }}") }
+    }
+}
+
+priv fn settle(mut r: Report, path: str, b: Backup) needs { std.sys.Process, std.sys.Clock } {
+    try { check_file(mut r, b, path)? } catch {
+        Broken { why } => r.miss("failed", why),
+        Blocked { why } => block(mut r, why),
+    }
+}
+
+/// A problem found earlier still counts, so a stale backup stays bad when Docker is down.
+priv fn block(mut r: Report, why: str) {
+    r.steps.push(Step { ok: false, name: "stopped", detail: "could not check it: $why" })
+    if r.verdict == .Good { r.verdict = .Unchecked }
+}
+
+priv fn clean(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => return } }
+
+priv fn work_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Blocked } {
+    let base = std.sys.Env.var("RESTORECHECK_TMP").unwrap_or("/tmp")
+    let dir = "$base/restorecheck-${std.sys.Process.pid()}-${std.sys.Clock.now() / 1000}"
+    try {
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    } catch { std.sys.IoError { kind, .. } => fail Blocked { why: "could not write in $base: ${kind.message()}" } }
+    dir
+}
+
+priv fn fetch(mut r: Report, s: Storage, b: Backup, dir: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Blocked, Broken } {
+    let .Some(f) = pick(list_objects(s, b.prefix)?) else { fail Broken { why: "there is no backup under ${b.prefix}" } }
+    check_listing(mut r, b, f, std.sys.Clock.wall().ns / 1000000000)
+    if f.newest.size == 0 { fail Broken { why: "the file is empty" } }
+    docker_ready()?
+    // the download, plus room for the restored data
+    let need = f.newest.size * 4 + 1000000000
+    let free = free_space(dir)?
+    if free < need { fail Blocked { why: "it needs about ${size_text(need)} of free disk and there are ${size_text(free)}" } }
+    let path = "$dir/backup"
+    download(s, f.newest.key, path, b.timeout_minutes * 60)?
+    let got = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail Blocked { why: "the download left no file" } }
+    if got.len != f.newest.size { fail Blocked { why: "the download stopped at ${size_text(got.len)} of ${size_text(f.newest.size)}" } }
+    path
+}
+
+/// The nightly path: newest object, download, restore, verdict.
+pub fn check_backup(s: Storage, b: Backup) -> Report needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let r = Report.new(b.name)
+    let clock = std.time.Timer.start()
+    try {
+        let dir = work_dir()?
+        defer clean(dir)
+        let path = fetch(mut r, s, b, dir)?
+        settle(mut r, path, b)
+    } catch {
+        Broken { why } => r.miss("failed", why),
+        Blocked { why } => block(mut r, why),
+    }
+    r.total_s = clock.elapsed_ms() / 1000
+    r
+}
+
+/// Checks a file that is already on disk.
+pub fn check_path(path: str, b: Backup) -> Report needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let r = Report.new(b.name)
+    r.key = path.clone()
+    let clock = std.time.Timer.start()
+    try {
+        let there = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail Blocked { why: "$path cannot be read" } }
+        if there.kind != .File { fail Blocked { why: "$path is not a file" } }
+        r.size = there.len
+        docker_ready()?
+        // scratch files go next to a link, never next to the backup
+        let dir = work_dir()?
+        defer clean(dir)
+        let link = "$dir/backup"
+        let full = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail Blocked { why: "$path cannot be read" } }
+        std.sys.Fs.symlink(full, link) catch { std.sys.IoError { kind, .. } => fail Blocked { why: "could not prepare the file: ${kind.message()}" } }
+        settle(mut r, link, b)
+    } catch {
+        Blocked { why } => block(mut r, why),
+    }
+    r.total_s = clock.elapsed_ms() / 1000
+    r
+}

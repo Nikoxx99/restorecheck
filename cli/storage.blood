@@ -1,0 +1,152 @@
+/// Lists and downloads objects over the S3 API. `curl` signs the requests and carries TLS.
+namespace restorecheck
+
+/// Something outside the backup got in the way: network, credentials, Docker or a missing image.
+pub struct Blocked { pub why: str }
+
+@derive(Eq)
+pub struct Object {
+    pub key: str
+    pub size: u64
+    /// Seconds since 1970.
+    pub modified: i64
+}
+
+/// A quoted value of a `curl` configuration file.
+pub fn curl_value(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+/// Runs `curl` with its options on standard input, so no secret shows up in the process list.
+pub fn curl(options: str, timeout_s: u64) -> std.sys.Output needs { std.sys.Process } fails { Blocked } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, timeout_s * 1000000000)
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        // when the write fails curl has already quit, and its status says why
+        let _ = try child.write_all(std.bytes.of_str("silent\nshow-error\nconnect-timeout = 20\n$options").view_of())
+        child.close_stdin()
+        child.close()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Blocked { why: "could not run curl: ${kind.message()}" },
+    }
+}
+
+/// Percent-encodes everything outside the unreserved set, as the signature expects.
+pub fn encode(s: str, keep_slash: bool) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || is_digit(b) || b == '-' || b == '_' || b == '.' || b == '~' || (keep_slash && b == '/')
+        if plain { out.push_byte(b) } else {
+            out.push("%")
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out
+}
+
+priv fn signed(s: Storage) -> str {
+    let out = "aws-sigv4 = \"aws:amz:${curl_value(s.aws_region)}:s3\"\nuser = \"${curl_value(s.access_key)}:${curl_value(s.secret_key)}\"\n"
+    if !s.session_token.is_empty() { out.push("header = \"x-amz-security-token: ${curl_value(s.session_token)}\"\n") }
+    out
+}
+
+pub fn xml_text(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#34;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&#43;", "+").replace("&amp;", "&")
+}
+
+/// The objects of one `ListObjectsV2` page and the token of the next one.
+pub fn parse_listing(xml: str) -> (Vec<Object>, str) {
+    let out: Vec<Object> = []
+    for part in xml.split("<Contents>") {
+        let .Some(key) = between(part, "<Key>", "</Key>") else { continue }
+        let .Some(size) = between(part, "<Size>", "</Size>") else { continue }
+        let .Some(when) = between(part, "<LastModified>", "</LastModified>") else { continue }
+        let bytes = std.num.parse_u64(size) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let t = std.time.parse_rfc3339(when) catch { std.Malformed { .. } => continue }
+        out.push(Object { key: xml_text(key), size: bytes, modified: t.ns / 1000000000 })
+    }
+    let next = if xml.contains("<IsTruncated>true</IsTruncated>") { between(xml, "<NextContinuationToken>", "</NextContinuationToken>").unwrap_or("") } else { "" }
+    (out, xml_text(next))
+}
+
+/// Explains a refused request in terms of the setting to fix.
+pub fn storage_error(status: str, body: str, s: Storage) -> str {
+    let code = between(body, "<Code>", "</Code>").unwrap_or("")
+    match code {
+        "NoSuchBucket" => "the bucket \"${s.bucket}\" does not exist at ${s.endpoint}",
+        "InvalidAccessKeyId" => "the storage does not know this access key",
+        "SignatureDoesNotMatch" => "the secret key or the region is wrong",
+        "AccessDenied" => "the access key cannot read the bucket \"${s.bucket}\"",
+        _ => if code.is_empty() { "the storage answered with HTTP $status" } else { "the storage answered $code (HTTP $status)" },
+    }
+}
+
+priv fn curl_error(o: std.sys.Output) -> str {
+    if o.timed_out { return "the storage took too long to answer" }
+    let line = o.stderr.trim()
+    if line.is_empty() { "curl stopped without saying why" } else { clip(line, 300) }
+}
+
+/// Every object under `prefix`, in key order.
+pub fn list_objects(s: Storage, prefix: str) -> Vec<Object> needs { std.sys.Process } fails { Blocked } {
+    let all: Vec<Object> = []
+    let token = ""
+    while true {
+        let url = "${s.endpoint}/${encode(s.bucket, false)}?"
+        if !token.is_empty() { url.push("continuation-token=${encode(token, false)}&") }
+        url.push("list-type=2&max-keys=1000&prefix=${encode(prefix, false)}")
+        let o = curl("${signed(s)}url = \"${curl_value(url)}\"\nretry = 3\nwrite-out = \"\\n%{http_code}\"\n", 120)?
+        if o.status != .Code(0) { fail Blocked { why: curl_error(o) } }
+        let cut = o.stdout.len()
+        while cut > 0 && o.stdout.byte(cut - 1) != '\n' { cut -= 1 }
+        let status = o.stdout[cut..o.stdout.len()].clone()
+        if status != "200" { fail Blocked { why: storage_error(status, o.stdout, s) } }
+        let page = parse_listing(o.stdout)
+        for x in page.0 { all.push(x.clone()) }
+        if page.1.is_empty() { break }
+        token = page.1.clone()
+    }
+    all
+}
+
+pub fn download(s: Storage, key: str, to: str, timeout_s: u64) needs { std.sys.Process } fails { Blocked } {
+    let url = "${s.endpoint}/${encode(s.bucket, false)}/${encode(key, true)}"
+    let o = curl("${signed(s)}url = \"${curl_value(url)}\"\noutput = \"${curl_value(to)}\"\nretry = 3\nwrite-out = \"%{http_code}\"\n", timeout_s)?
+    if o.status != .Code(0) { fail Blocked { why: "the download failed: ${curl_error(o)}" } }
+    if o.stdout.trim() != "200" { fail Blocked { why: storage_error(o.stdout.trim(), "", s) } }
+}
+
+/// Backups of one database share this: the key up to its first run of four digits, where dates start.
+pub fn family(key: str) -> str {
+    let run: u64 = 0
+    let from = key.len() - base_name(key).len()
+    for i in from..key.len() {
+        if is_digit(key.byte(i)) {
+            run += 1
+            if run == 4 { return key[0..i - 3].clone() }
+        } else { run = 0 }
+    }
+    key.clone()
+}
+
+/// The newest backup, the one before it in the same family, and how many there are.
+pub struct Found {
+    pub newest: Object
+    pub previous: Option<Object>
+    pub count: u64
+}
+
+pub fn pick(objects: Vec<Object>) -> Option<Found> {
+    let files = [o.clone() for o in objects if !o.key.ends_with("/")]
+    files.sort_by { a, b => b.modified.cmp(a.modified) }
+    if files.is_empty() { return .None }
+    let newest = files[0].clone()
+    let fam = family(newest.key)
+    let same = [o.clone() for o in files if family(o.key) == fam]
+    let previous: Option<Object> = if same.len() > 1 { .Some(same[1].clone()) } else { .None }
+    .Some(Found { newest, previous, count: files.len() })
+}

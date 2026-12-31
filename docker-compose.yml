@@ -1,0 +1,11 @@
+services:
+  restorecheck:
+    image: ghcr.io/nikoxx99/restorecheck
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./restorecheck.toml:/restorecheck.toml:ro
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      SLACK_WEBHOOK: ${SLACK_WEBHOOK:-}
