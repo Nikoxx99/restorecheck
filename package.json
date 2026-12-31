@@ -5,7 +5,8 @@
   "scripts": {
     "build": "bash scripts/build.sh",
     "dev": "node scripts/serve.mjs",
-    "deploy": "bash scripts/build.sh && wrangler deploy"
+    "deploy": "bash scripts/build.sh && wrangler deploy",
+    "indexnow": "node scripts/indexnow.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.40.0"

@@ -12,7 +12,7 @@ Restores the newest database backup from S3 or R2 in a throwaway container and s
 
 - `bash scripts/blood.sh check|lint|test cli`. On Windows it runs in WSL over a copy.
 - `bash scripts/blood.sh build restorecheck.main --release --target x86_64-unknown-linux-musl -o target/restorecheck`, then `test/e2e.sh target/restorecheck` in Linux with Docker.
-- `bash scripts/build.sh` writes the website to `dist/`; `node scripts/serve.mjs` serves it. `pnpm run deploy` publishes it, after merging to `main`.
+- `bash scripts/build.sh` writes the website to `dist/`; `node scripts/serve.mjs` serves it. `pnpm run deploy` publishes it, after merging to `main`, and `pnpm indexnow` tells the search engines.
 - A release is a tag `vX.Y.Z` that matches `VERSION` in `cli/main.blood` and `cli/package.blood`: it publishes the image and the binaries.
 
 ## Rules
